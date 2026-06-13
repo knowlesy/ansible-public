@@ -1,8 +1,14 @@
-# Ignore Git internals
+# ==============================================================================
+# DOCKER CONTEXT — excludes everything not needed for Ansible container build
+# Reduces context size and prevents leaking sensitive material into images
+# ==============================================================================
+
+# Git internals and history
 .git
 .gitignore
+.gitattributes
 
-# Ignore sensitive secrets and keys (Crucial for container security!)
+# === SECURITY: SECRETS, KEYS, CERTS ===
 *.pem
 *.key
 *.crt
@@ -12,20 +18,52 @@
 secrets/
 certs/
 
-# Ignore Python local environments and caches
+# === ANSIBLE-SPECIFIC RUNTIME ARTIFACTS ===
+# Never include fact caches or credential material in images
+.ansible_fact_cache/
+fact_cache/
+.ansible_inventory_cache/
+*.retry
+vault_pass.txt
+.vault_pass
+kubeconfig*
+id_rsa*
+id_ed25519*
+known_hosts
+
+# === PYTHON & BUILD ARTIFACTS ===
 __pycache__/
 *.py[cod]
 *$py.class
-env/
-venv/
-.venv/
+.Python
+build/
+dist/
+*.egg-info/
 .pytest_cache/
+.venv/
+venv/
 
-# Ignore PowerShell logs and local testing data
+# === LOGS & RUNTIME STATE ===
+logs/
 *.log
-*.clixml
+.run-history
 
-# Ignore local Helm/Argo build artifacts or pulled dependencies
-charts/
-*.tgz
-manifests/
+# === IDE & DEVELOPMENT ===
+.vscode/
+.idea/
+*.code-workspace
+.history/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# === DOCUMENTATION & REFERENCE (keep README, but exclude plans) ===
+docs/Agent-plan.md
+docs/repomix-output.xml
+
+# === VENDORED DEPENDENCIES (not needed in image) ===
+rundeck-mcp-server/
+.tox/
+.nox/
+molecule/*/tmp/

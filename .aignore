@@ -1,0 +1,61 @@
+# ==============================================================================
+# AI CONTEXT BOUNDARIES (same as .copilotignore for consistency)
+# ==============================================================================
+
+# === SECRETS, KEYS, CERTS ===
+*.pem
+*.key
+*.crt
+*.cert
+*.pfx
+.env*
+secrets/
+certs/
+
+# === ANSIBLE VAULT & SENSITIVE VARS ===
+*vault*.yml
+*vault*.yaml
+vault.yml
+vault_pass.txt
+.vault_pass
+.vault-password
+**/group_vars/**/secrets.yml
+**/group_vars/**/vault.yml
+**/host_vars/**/secrets.yml
+**/host_vars/**/vault.yml
+
+# === AZURE / CLOUD CREDENTIALS ===
+*.azureauth
+credentials.json
+azure_credentials*
+sp_credentials*
+kubeconfig*
+*.kubeconfig
+
+# === SSH & AUTHENTICATION MATERIAL ===
+id_rsa*
+id_ed25519*
+id_dsa*
+known_hosts
+
+# === ANSIBLE RUNTIME ARTIFACTS ===
+.ansible_fact_cache/
+fact_cache/
+.ansible_inventory_cache/
+*.retry
+
+# === DOWNLOADED DEPENDENCIES ===
+collections/*/
+!collections/requirements.yml
+roles/*/
+!roles/.gitkeep
+
+# === PYTHON & BUILD ARTIFACTS ===
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# === LOGS & RUNTIME ===
+logs/
+*.log

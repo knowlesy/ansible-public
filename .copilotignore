@@ -1,4 +1,9 @@
-# === SECRETS & CERTS (Keep out of source control) ===
+# ==============================================================================
+# AI CONTEXT BOUNDARIES for GitHub Copilot, Cursor, Gemini, Claude
+# Prevents AI agents from processing sensitive material and reduces token usage
+# ==============================================================================
+
+# === SECRETS, KEYS, CERTS (Keep out of AI context) ===
 *.pem
 *.key
 *.crt
@@ -8,54 +13,70 @@
 secrets/
 certs/
 
-# === PYTHON ===
-__pycache__/
-*.py[cod]
-*$py.class
-.Python
-env/
-venv/
-.venv/
-pip-log.txt
-pip-delete-this-directory.txt
-
-# === POWERSHELL ===
-.ps1[^1]
-*.log
-*.clixml
-
-# === HELM & ARGO ===
-# Ignore fetched dependencies (let helm dependency update fetch them)
-charts/
-*.tgz
-# Local user values files you don't want in git
-my-values.yaml
-.argocd-source-*.yaml
-
-# === ANSIBLE SENSITIVE VARS & CREDENTIAL PATHS ===
-# Ansible Vault payloads and decrypted material must never reach an AI context
+# === ANSIBLE VAULT & SENSITIVE VARS ===
+# Ansible vault payloads and decrypted material must never reach an AI context
 *vault*.yml
 *vault*.yaml
 vault.yml
 vault_pass.txt
 .vault_pass
 .vault-password
-# Decrypted/secret group_vars and host_vars (encrypted-at-rest convention)
+# Decrypted group_vars and host_vars (encrypted-at-rest convention)
 **/group_vars/**/secrets.yml
 **/group_vars/**/vault.yml
 **/host_vars/**/secrets.yml
 **/host_vars/**/vault.yml
-# Azure / cloud credential files
+
+# === AZURE / CLOUD CREDENTIALS ===
+# Azure credential files and kubeconfigs
 *.azureauth
 credentials.json
 azure_credentials*
 sp_credentials*
-# Distributed kubeconfigs and SSH material
 kubeconfig*
 *.kubeconfig
+
+# === SSH & AUTHENTICATION MATERIAL ===
+# SSH keys, known_hosts, and key material never go to AI
 id_rsa*
 id_ed25519*
+id_dsa*
 known_hosts
-# Retrieved fact caches may contain host metadata
+
+# === ANSIBLE RUNTIME ARTIFACTS ===
+# Fact caches and inventory caches contain host metadata
 .ansible_fact_cache/
 fact_cache/
+.ansible_inventory_cache/
+*.retry
+
+# === DOWNLOADED DEPENDENCIES ===
+# Avoid flooding AI context with installed collections/roles
+collections/*/
+!collections/requirements.yml
+roles/*/
+!roles/.gitkeep
+
+# === PYTHON & BUILD ARTIFACTS ===
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# === LOGS & RUNTIME STATE ===
+logs/
+*.log
+.run-history
+
+# === IDE & SYSTEM CLUTTER ===
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

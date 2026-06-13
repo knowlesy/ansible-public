@@ -1,5 +1,5 @@
 # ==============================================================================
-# 1. CORE SECURITY, KEYS, & CERTS (Must align across .gitignore, .dockerignore, etc.)
+# CORE SECURITY: SECRETS, KEYS, CERTS (Must align across all ignore files)
 # ==============================================================================
 *.pem
 *.key
@@ -12,17 +12,44 @@ secrets/
 certs/
 
 # ==============================================================================
-# 2. PYTHON 
+# ANSIBLE-SPECIFIC (fact/inventory cache, vault, kubeconfig, SSH material)
 # ==============================================================================
-# Byte-compiled / optimized / DLL files
+# Ansible fact cache — host metadata should not be committed
+.ansible_fact_cache/
+fact_cache/
+.ansible_inventory_cache/
+
+# Ansible retry files from failed playbook runs
+*.retry
+
+# Vault password files and decrypted vault playbooks
+.vault_pass
+.vault-password
+vault_pass.txt
+*vault*.yml
+*vault*.yaml
+vault.yml
+
+# Retrieved kubeconfigs (never commit cluster credentials)
+kubeconfig*
+*.kubeconfig
+
+# SSH keys and known_hosts
+id_rsa*
+id_ed25519*
+id_dsa*
+known_hosts
+
+# Downloaded/installed collections and roles
+collections/*/
+roles/*/
+
+# ==============================================================================
+# PYTHON
+# ==============================================================================
 __pycache__/
 *.py[cod]
 *$py.class
-
-# C extensions
-*.so
-
-# Distribution / packaging
 .Python
 build/
 develop-eggs/
@@ -41,16 +68,12 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
-
-# Virtual Environments
 env/
 venv/
 .venv/
 ENV/
 env.bak/
 venv.bak/
-
-# Testing / Type checking caches
 .pytest_cache/
 .tox/
 .nox/
@@ -62,48 +85,51 @@ htmlcov/
 .ruff_cache/
 
 # ==============================================================================
-# 3. POWERSHELL
+# TESTING / MOLECULE
 # ==============================================================================
-# PowerShell XML serialization files and execution logs
-.ps1[^1]
-*.log
-*.clixml
-modules/
+# Molecule instance state and generated tests
+molecule/*/tmp/
+molecule/*/log/
+.pytest_cache/
+.testmon.db
 
 # ==============================================================================
-# 4. HELM & ARGOCD
+# LOCAL BUILD / RENDERED ARTIFACTS
 # ==============================================================================
-# Ignore fetched dependencies (always let `helm dependency update` fetch them fresh)
-charts/
-*.tgz
-
-# Ignore locally rendered manifests or tool-specific output data
-my-values.yaml
-.argocd-source-*.yaml
-manifests/
-extracted-charts/
+# Templated configs that are regenerated on each run
+*.rendered
+*.manifest
+build-artifacts/
 
 # ==============================================================================
-# 5. DOCKER & CONTAINER LOCAL ARTIFACTS
+# IDE & SYSTEM
 # ==============================================================================
-# Prevent tracking local container state or build dumps
-.dockerignore
-docker-compose.override.yml
-
-# ==============================================================================
-# 6. SYSTEM & IDE CLUTTER
-# ==============================================================================
-# OS files
 .DS_Store
 Thumbs.db
 ehthumbs.db
 Desktop.ini
-
-# IDE - VS Code / Cursor
 .vscode/
 !.vscode/extensions.json
 .history/
 *.code-workspace
-
-# IDE - EditorConfig local overrides (if any)
 .editorconfig.local
+.idea/
+*.swp
+*.swo
+*~
+.vagrant/
+
+# ==============================================================================
+# LOGS & RUNTIME
+# ==============================================================================
+logs/
+*.log
+*.clixml
+.run-history
+
+# ==============================================================================
+# DOCKER & VENDORED DEPENDENCIES
+# ==============================================================================
+docker-compose.override.yml
+# Exclude the vendored Rundeck MCP server (has its own .git)
+# rundeck-mcp-server/ is intentionally tracked for reference
