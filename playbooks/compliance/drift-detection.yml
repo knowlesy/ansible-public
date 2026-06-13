@@ -1,0 +1,139 @@
+---
+# ==============================================================================
+# Compliance — Configuration drift detection (ISO 27001 Control 8.9)
+#
+# Ansible is agentless, so we detect unauthorised drift by scheduling read-only
+# CHECK-mode probes of the controls that matter and treating any `changed`
+# result as drift. Rundeck runs this every 4 hours (rundeck/iso27001-audit.yaml).
+#
+# Invocation (Rundeck supplies the flags):
+#   ansible-playbook playbooks/compliance/drift-detection.yml --check --diff
+#
+# Design notes:
+#   * Each probe is the *desired state* of a control. Under --check it reports
+#     `changed: true` if the live host has drifted from it, but never mutates.
+#   * `check_mode: true` on the play is a hard guarantee against mutation even
+#     if the operator forgets `--check`.
+#   * Per-host drift is aggregated from the registered probe results, POSTed to
+#     ELK via the uri module, and then the run FAILS so Rundeck raises the alert.
+# ==============================================================================
+- name: "Drift detection :: probe controls (check-mode)"
+  hosts: "{{ drift_scope | default('all') }}"
+  gather_facts: true
+  check_mode: true               # never mutate, even without --check
+  any_errors_fatal: false
+  tasks:
+    # --- Linux control probes -------------------------------------------------
+    - name: "Probe :: Linux baseline controls"
+      when: ansible_facts['system'] | default('') == 'Linux'
+      block:
+        - name: "Probe :: SSH hardening drop-in present & correct"
+          ansible.builtin.copy:
+            dest: /etc/ssh/sshd_config.d/10-ansible-hardening.conf
+            content: |
+              # {{ ansible_managed }}
+              PasswordAuthentication no
+              PermitRootLogin no
+              ChallengeResponseAuthentication no
+              X11Forwarding no
+              MaxAuthTries 4
+            mode: "0644"
+          register: _p_ssh
+
+        - name: "Probe :: auditd enabled (audit trail)"
+          ansible.builtin.systemd_service:
+            name: auditd
+            state: started
+            enabled: true
+          register: _p_auditd
+
+        - name: "Probe :: chrony time sync running"
+          ansible.builtin.systemd_service:
+            name: chronyd
+            state: started
+            enabled: true
+          register: _p_chrony
+
+    # --- Windows control probes ----------------------------------------------
+    - name: "Probe :: Windows baseline controls"
+      when: ansible_facts['os_family'] | default('') == 'Windows'
+      block:
+        - name: "Probe :: TLS 1.2 enabled (SCHANNEL client)"
+          ansible.windows.win_regedit:
+            path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client'
+            name: Enabled
+            data: 1
+            type: dword
+          register: _p_tls
+
+        - name: "Probe :: Windows Time service running"
+          ansible.windows.win_service:
+            name: W32Time
+            state: started
+            start_mode: auto
+          register: _p_w32time
+
+    # --- Aggregate this host's probe results ---------------------------------
+    - name: Collect probe results that exist for this host
+      ansible.builtin.set_fact:
+        _host_probes: >-
+          {{ [_p_ssh, _p_auditd, _p_chrony, _p_tls, _p_w32time]
+             | select('defined') | list }}
+
+    - name: Compute this host's drift count
+      ansible.builtin.set_fact:
+        host_drift_count: >-
+          {{ _host_probes | selectattr('changed', 'defined')
+             | selectattr('changed') | list | length }}
+        host_drift_controls: >-
+          {{ _host_probes | selectattr('changed', 'defined')
+             | selectattr('changed') | map(attribute='item', default=omit)
+             | list }}
+
+# ------------------------------------------------------------------------------
+# Aggregate across the scanned hosts, alert ELK, and fail on any drift.
+# ------------------------------------------------------------------------------
+- name: "Drift detection :: aggregate & alert"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    _scanned: "{{ groups[drift_scope | default('all')] | default([]) }}"
+  tasks:
+    - name: Build list of drifted hosts from per-host counts
+      ansible.builtin.set_fact:
+        _drifted: >-
+          {{ _scanned
+             | map('extract', hostvars)
+             | selectattr('host_drift_count', 'defined')
+             | selectattr('host_drift_count', 'int', '>', 0)
+             | map(attribute='inventory_hostname') | list }}
+
+    - name: Post a formatted drift alert payload to ELK
+      ansible.builtin.uri:
+        url: "{{ elk_endpoint }}/{{ elk_index_prefix }}-drift/_doc"
+        method: POST
+        body_format: json
+        body:
+          event: "configuration_drift_detected"
+          control: "ISO27001-8.9"
+          scope: "{{ drift_scope | default('all') }}"
+          drifted_host_count: "{{ _drifted | length }}"
+          drifted_hosts: "{{ _drifted }}"
+          rundeck_exec_id: "{{ lookup('env', 'RD_JOB_EXECID') | default('manual', true) }}"
+          rundeck_user: "{{ lookup('env', 'RD_JOB_USERNAME') | default('manual', true) }}"
+          timestamp: "{{ now(utc=true).isoformat() }}"
+        status_code: [200, 201]
+      when: _drifted | length > 0
+
+    - name: Fail the job when drift exists (raises the Rundeck alert)
+      ansible.builtin.fail:
+        msg: >-
+          Drift detected on {{ _drifted | length }} host(s):
+          {{ _drifted | join(', ') }}. See ELK index {{ elk_index_prefix }}-drift.
+      when: _drifted | length > 0
+
+    - name: Report clean baseline
+      ansible.builtin.debug:
+        msg: "No configuration drift across scope '{{ drift_scope | default('all') }}'."
+      when: _drifted | length == 0

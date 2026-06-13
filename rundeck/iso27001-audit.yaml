@@ -1,0 +1,106 @@
+---
+# ==============================================================================
+# Rundeck scheduled compliance jobs — ISO 27001 audit & drift detection
+#   rd jobs load -f rundeck/iso27001-audit.yaml -F yaml --project AnsiblePlatform
+#
+# These jobs are owned by the `compliance` RBAC group (read-only operators) and
+# run unattended on a schedule. They produce the evidence trail auditors need:
+#   1. Drift detection every 4 hours (Control 8.9 — Configuration Management).
+#   2. Forwarding of every Rundeck execution record (who/what/when/outcome) to
+#      ELK for access-control auditing (Controls 8.15 / 5.18).
+# ==============================================================================
+
+- name: "Compliance :: Drift Detection (every 4h)"
+  group: compliance
+  description: >-
+    Scheduled --check --diff run of the desired-state baselines. Any drift fails
+    the job and posts a formatted alert to the ELK drift index.
+  loglevel: INFO
+  executionEnabled: true
+  multipleExecutions: false
+  # --- Schedule: top of the hour, every 4 hours -----------------------------
+  schedule:
+    time:
+      hour: "0,4,8,12,16,20"
+      minute: "0"
+      seconds: "0"
+    month: "*"
+    year: "*"
+    dayofweek:
+      day: "*"
+  schedules: []
+  # --- Notifications: alert on failure (= drift detected) -------------------
+  notification:
+    onfailure:
+      plugin:
+        type: WebhookNotification
+        configuration:
+          urls: "https://elk.aks.internal.contoso.net:9200/ansible-automation-drift-jobstate/_doc"
+      email:
+        recipients: "platform-secops@contoso.net"
+        subject: "[ISO27001] Configuration drift detected — ${job.name} #${job.execid}"
+  options:
+    - name: drift_scope
+      description: "Inventory group to audit"
+      value: "all"
+      values: ["all", "tenant_aaa", "tenant_abc", "tenant_def", "tenant_ghi", "role_nva", "role_nginx"]
+  sequence:
+    keepgoing: false
+    strategy: parallel
+    commands:
+      - description: "Run drift detection in check + diff mode"
+        script: |-
+          ansible-playbook playbooks/compliance/drift-detection.yml \
+            --check --diff \
+            --limit "${option.drift_scope}" \
+            -e "drift_scope=${option.drift_scope}"
+
+# ------------------------------------------------------------------------------
+# Audit-log forwarding. Rundeck exposes execution metadata as RD_* env vars to
+# every step; this job ships a normalised access/audit record to ELK after each
+# automation run so the security team has an immutable who-ran-what trail.
+#
+# In production this is wired as a *global* Rundeck log filter / execution-
+# lifecycle plugin, but it is expressed here as a referenceable job so the
+# field mapping (user id, job, timestamp, outcome) is reviewable in git.
+# ------------------------------------------------------------------------------
+- name: "Compliance :: Forward Execution Audit Record to ELK"
+  group: compliance
+  description: >-
+    Pushes Rundeck execution history (user id, job, timestamp, outcome) to ELK
+    for access-control auditing. Triggered as the final step of every job via a
+    job reference, and also runnable ad-hoc to backfill.
+  executionEnabled: true
+  options:
+    - name: audited_job
+      description: "Name of the job whose execution is being recorded"
+      required: true
+    - name: audited_outcome
+      required: true
+      values: ["succeeded", "failed", "aborted"]
+  sequence:
+    keepgoing: true
+    commands:
+      - description: "POST normalised audit record to ELK"
+        script: |-
+          curl -sS -X POST \
+            "https://elk.aks.internal.contoso.net:9200/ansible-automation-audit/_doc" \
+            -H 'Content-Type: application/json' \
+            -d "{
+              \"event\": \"rundeck_execution\",
+              \"control\": \"ISO27001-8.15\",
+              \"job\": \"${option.audited_job}\",
+              \"execution_id\": \"${job.execid}\",
+              \"user_id\": \"${job.username}\",
+              \"node_filter\": \"${job.filter}\",
+              \"outcome\": \"${option.audited_outcome}\",
+              \"started\": \"${job.starttime}\",
+              \"timestamp\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"
+            }"
+  # Attach to every other job as an always-run notification so no execution
+  # escapes the audit trail.
+  notification:
+    onstart:
+      email:
+        recipients: "soc-audit@contoso.net"
+        subject: "[Audit] ${option.audited_job} started by ${job.username}"

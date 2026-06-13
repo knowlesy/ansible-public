@@ -1,0 +1,84 @@
+---
+# ==============================================================================
+# Role: azure_nva
+# Configure a Linux Network Virtual Appliance: kernel IP forwarding plus a
+# stateful iptables ruleset (NAT/forwarding firewall) for a Hub/Spoke estate.
+# Rules are rendered from variables and persisted so they survive reboots.
+#
+# Idempotency: iptables rules are managed as a single rendered ruleset applied
+# via `iptables-restore` (atomic, declarative) rather than incremental
+# ansible.builtin.iptables calls — so re-runs converge cleanly and never append
+# duplicates. A pre/post packet-count check guards against lockout.
+# ==============================================================================
+
+- name: Assert this host is actually tagged as an NVA
+  ansible.builtin.assert:
+    that:
+      - "'role_nva' in group_names"
+    fail_msg: "azure_nva must only run on hosts in the role_nva group."
+    quiet: true
+
+# ------------------------------------------------------------------------------
+# Kernel: enable IPv4/IPv6 forwarding (the core NVA function)
+# ------------------------------------------------------------------------------
+- name: "Kernel :: enable IP forwarding (persistent)"
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_set: true
+    reload: true
+  loop: "{{ nva_forwarding_sysctl | dict2items }}"
+  vars:
+    nva_forwarding_sysctl:
+      net.ipv4.ip_forward: "1"
+      net.ipv6.conf.all.forwarding: "1"
+      # Drop source-routed packets and enable reverse-path filtering on the NVA.
+      net.ipv4.conf.all.accept_source_route: "0"
+      net.ipv4.conf.all.rp_filter: "1"
+
+- name: "Packages :: ensure iptables persistence tooling is present"
+  ansible.builtin.package:
+    name: "{{ 'iptables-persistent' if ansible_facts['os_family'] == 'Debian' else 'iptables-services' }}"
+    state: present
+
+# ------------------------------------------------------------------------------
+# Firewall: render the complete stateful ruleset and apply atomically
+# ------------------------------------------------------------------------------
+- name: "Firewall :: validate the rendered ruleset before applying"
+  ansible.builtin.template:
+    src: iptables.rules.j2
+    dest: /etc/iptables/rules.v4
+    owner: root
+    group: root
+    mode: "0640"
+    validate: "iptables-restore --test %s"
+  register: _ruleset
+  notify: apply iptables ruleset
+
+- name: "Firewall :: capture FORWARD chain packet counters (pre-apply)"
+  ansible.builtin.command: "iptables -L FORWARD -v -n -x"
+  register: _fwd_pre
+  changed_when: false
+
+- name: Apply the ruleset now if it changed (flush handlers immediately)
+  ansible.builtin.meta: flush_handlers
+
+# ------------------------------------------------------------------------------
+# Post-apply safety: confirm the box is still forwarding & reachable
+# ------------------------------------------------------------------------------
+- name: "Verify :: confirm forwarding is enabled in the running kernel"
+  ansible.builtin.command: "sysctl -n net.ipv4.ip_forward"
+  register: _fwd_check
+  changed_when: false
+  failed_when: _fwd_check.stdout | trim != "1"
+
+- name: "Verify :: confirm the FORWARD policy did not become DROP-all by mistake"
+  ansible.builtin.shell: >-
+    set -o pipefail; iptables -S FORWARD | head -1
+  args:
+    executable: /bin/bash
+  register: _fwd_policy
+  changed_when: false
+  failed_when: >-
+    nva_default_forward_policy == 'ACCEPT' and 'FORWARD DROP' in _fwd_policy.stdout

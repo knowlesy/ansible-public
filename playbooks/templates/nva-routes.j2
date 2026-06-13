@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+# Persistent static routes for NVA {{ inventory_hostname }}.
+# Re-applied by networkd-dispatcher on every "routable" transition so routes
+# survive reboots. Managed by Ansible — do not edit by hand.
+set -euo pipefail
+
+{% if route_action | default('add') == 'add' %}
+ip route replace {{ route_cidr }} via {{ route_gateway }}
+{% endif %}

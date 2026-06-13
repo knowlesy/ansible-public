@@ -1,0 +1,130 @@
+---
+# ==============================================================================
+# Performance Testers — Temporarily elevate log levels to DEBUG (auto-rollback)
+#
+# Persona:  Performance Testers (Rundeck RBAC: perf-testers)
+# Purpose:  Raise Nginx + AKS workload log verbosity to DEBUG for the duration of
+#           a load test, then AUTOMATICALLY revert after `debug_duration_minutes`.
+#           The rollback is unconditional (always block) so a forgotten DEBUG
+#           setting can never persist and flood ELK / degrade prod-like perf runs.
+#
+# Two targets in one job:
+#   * Nginx web tier (role_nginx)  — error_log level via drop-in + reload
+#   * AKS deployment (kubernetes)  — log-level env var patched on a Deployment
+#
+# Required extra_vars (Rundeck options):
+#   debug_duration_minutes   default 30 (max enforced to 120)
+#   nginx_enabled            bool, default true
+#   aks_enabled              bool, default false
+#   aks_namespace, aks_deployment  (required when aks_enabled)
+# ==============================================================================
+- name: "Toggle DEBUG logging on Nginx (auto-revert)"
+  hosts: role_nginx
+  become: true
+  gather_facts: false
+  vars:
+    debug_duration_minutes: 30
+    nginx_enabled: true
+  pre_tasks:
+    - name: Clamp the debug window to a safe maximum
+      ansible.builtin.assert:
+        that:
+          - (debug_duration_minutes | int) > 0
+          - (debug_duration_minutes | int) <= 120
+        fail_msg: "debug_duration_minutes must be between 1 and 120."
+        quiet: true
+      run_once: true
+
+  tasks:
+    - name: Elevate then auto-revert Nginx logging
+      when: nginx_enabled | bool
+      block:
+        - name: Drop in DEBUG error_log override
+          ansible.builtin.copy:
+            dest: /etc/nginx/conf.d/zz-debug-logging.conf
+            content: "error_log /var/log/nginx/error.log debug;\n"
+            mode: "0644"
+          notify: reload nginx
+
+        - name: Flush handlers so DEBUG takes effect immediately
+          ansible.builtin.meta: flush_handlers
+
+        - name: "Hold at DEBUG for {{ debug_duration_minutes }} minute(s)"
+          ansible.builtin.pause:
+            minutes: "{{ debug_duration_minutes | int }}"
+
+      always:
+        - name: "ROLLBACK :: remove DEBUG override"
+          ansible.builtin.file:
+            path: /etc/nginx/conf.d/zz-debug-logging.conf
+            state: absent
+          notify: reload nginx
+
+        - name: Flush handlers to restore normal logging
+          ansible.builtin.meta: flush_handlers
+
+  handlers:
+    - name: reload nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: reloaded
+
+# ------------------------------------------------------------------------------
+# Second play: AKS workload DEBUG toggle (control node -> Kubernetes API)
+# ------------------------------------------------------------------------------
+- name: "Toggle DEBUG logging on an AKS deployment (auto-revert)"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    debug_duration_minutes: 30
+    aks_enabled: false
+  tasks:
+    - name: Elevate then auto-revert AKS workload log level
+      when: aks_enabled | bool
+      block:
+        - name: Validate AKS targeting
+          ansible.builtin.assert:
+            that:
+              - aks_namespace is defined
+              - aks_deployment is defined
+            fail_msg: "aks_namespace and aks_deployment are required when aks_enabled."
+            quiet: true
+
+        - name: "Patch deployment LOG_LEVEL=debug"
+          kubernetes.core.k8s:
+            state: patched
+            kind: Deployment
+            name: "{{ aks_deployment }}"
+            namespace: "{{ aks_namespace }}"
+            definition:
+              spec:
+                template:
+                  spec:
+                    containers:
+                      - name: "{{ aks_deployment }}"
+                        env:
+                          - name: LOG_LEVEL
+                            value: "debug"
+
+        - name: "Hold at DEBUG for {{ debug_duration_minutes }} minute(s)"
+          ansible.builtin.pause:
+            minutes: "{{ debug_duration_minutes | int }}"
+
+      always:
+        - name: "ROLLBACK :: restore LOG_LEVEL=info"
+          kubernetes.core.k8s:
+            state: patched
+            kind: Deployment
+            name: "{{ aks_deployment }}"
+            namespace: "{{ aks_namespace }}"
+            definition:
+              spec:
+                template:
+                  spec:
+                    containers:
+                      - name: "{{ aks_deployment }}"
+                        env:
+                          - name: LOG_LEVEL
+                            value: "info"
+          when: aks_enabled | bool

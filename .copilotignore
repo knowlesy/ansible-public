@@ -31,3 +31,31 @@ charts/
 # Local user values files you don't want in git
 my-values.yaml
 .argocd-source-*.yaml
+
+# === ANSIBLE SENSITIVE VARS & CREDENTIAL PATHS ===
+# Ansible Vault payloads and decrypted material must never reach an AI context
+*vault*.yml
+*vault*.yaml
+vault.yml
+vault_pass.txt
+.vault_pass
+.vault-password
+# Decrypted/secret group_vars and host_vars (encrypted-at-rest convention)
+**/group_vars/**/secrets.yml
+**/group_vars/**/vault.yml
+**/host_vars/**/secrets.yml
+**/host_vars/**/vault.yml
+# Azure / cloud credential files
+*.azureauth
+credentials.json
+azure_credentials*
+sp_credentials*
+# Distributed kubeconfigs and SSH material
+kubeconfig*
+*.kubeconfig
+id_rsa*
+id_ed25519*
+known_hosts
+# Retrieved fact caches may contain host metadata
+.ansible_fact_cache/
+fact_cache/

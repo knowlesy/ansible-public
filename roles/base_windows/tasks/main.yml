@@ -1,0 +1,124 @@
+---
+# ==============================================================================
+# Role: base_windows
+# Baseline configuration for the Windows fleet. Branches on OS version:
+#   * Windows Server 2012 (legacy, migrating off) — apply legacy TLS 1.2
+#     registry fixes so it can still talk to modern endpoints (Key Vault, ELK).
+#   * Windows Server 2025 — configure the native OpenSSH server and rely on
+#     modern TLS defaults.
+# Version detection uses ansible_facts['os_version'] (e.g. 6.3.* = 2012/R2,
+# 10.0.26* = 2025), never hostname guessing.
+# ==============================================================================
+
+- name: Gather Windows facts if not already present
+  ansible.windows.setup:
+    gather_subset:
+      - "!all"
+      - "min"
+  when: ansible_facts['os_version'] is not defined
+
+- name: Classify the Windows OS into a generation we branch on
+  ansible.builtin.set_fact:
+    win_generation: >-
+      {{ 'win2012' if ansible_facts['os_version'] is version('6.4', '<')
+         else ('win2025' if ansible_facts['os_version'] is version('10.0.26000', '>=')
+               else 'win_modern') }}
+
+# ------------------------------------------------------------------------------
+# Common baseline (all Windows generations)
+# ------------------------------------------------------------------------------
+- name: "Common :: set timezone"
+  community.windows.win_timezone:
+    timezone: "{{ windows_timezone | default('GMT Standard Time') }}"
+
+- name: "Common :: configure NTP time sources"
+  ansible.windows.win_shell: >-
+    w32tm /config /manualpeerlist:"{{ ntp_servers | join(' ') }}"
+    /syncfromflags:manual /update
+  register: _w32tm
+  changed_when: "'successfully' in _w32tm.stdout | lower"
+
+- name: "Common :: ensure baseline services are running"
+  ansible.windows.win_service:
+    name: "{{ item }}"
+    state: started
+    start_mode: auto
+  loop:
+    - W32Time
+    - EventLog
+
+# ------------------------------------------------------------------------------
+# Windows Server 2012 — legacy TLS 1.2 enablement
+# 2012/R2 ships with TLS 1.2 disabled for .NET / SCHANNEL in many builds, which
+# breaks outbound calls to Key Vault and modern ELK. These registry fixes are
+# the documented Microsoft remediation. Idempotent via win_regedit.
+# ------------------------------------------------------------------------------
+- name: "Win2012 :: enable TLS 1.2 (SCHANNEL + .NET strong crypto)"
+  ansible.windows.win_regedit:
+    path: "{{ item.path }}"
+    name: "{{ item.name }}"
+    data: "{{ item.data }}"
+    type: dword
+  loop:
+    # SCHANNEL client
+    - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client', name: 'Enabled', data: 1 }
+    - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Client', name: 'DisabledByDefault', data: 0 }
+    # SCHANNEL server
+    - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Server', name: 'Enabled', data: 1 }
+    - { path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\TLS 1.2\Server', name: 'DisabledByDefault', data: 0 }
+    # .NET Framework 4.x strong crypto (64-bit + WOW64)
+    - { path: 'HKLM:\SOFTWARE\Microsoft\.NETFramework\v4.0.30319', name: 'SchUseStrongCrypto', data: 1 }
+    - { path: 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework\v4.0.30319', name: 'SchUseStrongCrypto', data: 1 }
+  when: win_generation == 'win2012'
+  notify: reboot windows for tls
+
+- name: "Win2012 :: disable insecure legacy protocols (SSL 3.0 / TLS 1.0)"
+  ansible.windows.win_regedit:
+    path: 'HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL\Protocols\{{ item }}\Server'
+    name: Enabled
+    data: 0
+    type: dword
+  loop:
+    - "SSL 3.0"
+    - "TLS 1.0"
+  when: win_generation == 'win2012'
+  notify: reboot windows for tls
+
+# ------------------------------------------------------------------------------
+# Windows Server 2025 — native OpenSSH server
+# 2025 ships OpenSSH as an optional feature; we enable it so the host can be
+# managed over SSH (in addition to WinRM) and align with the Linux fleet's
+# key-based access model.
+# ------------------------------------------------------------------------------
+- name: "Win2025 :: install the OpenSSH Server capability"
+  ansible.windows.win_optional_feature:
+    name: OpenSSH.Server~~~~0.0.1.0
+    state: present
+  when: win_generation == 'win2025'
+  register: _openssh_feature
+
+- name: "Win2025 :: ensure sshd is running and set to auto-start"
+  ansible.windows.win_service:
+    name: sshd
+    state: started
+    start_mode: auto
+  when: win_generation == 'win2025'
+
+- name: "Win2025 :: default shell for SSH sessions = PowerShell 7"
+  ansible.windows.win_regedit:
+    path: 'HKLM:\SOFTWARE\OpenSSH'
+    name: DefaultShell
+    data: 'C:\Program Files\PowerShell\7\pwsh.exe'
+    type: string
+  when: win_generation == 'win2025'
+
+- name: "Win2025 :: open the firewall for inbound SSH (22/tcp)"
+  community.windows.win_firewall_rule:
+    name: OpenSSH-Server-In-TCP
+    localport: 22
+    action: allow
+    direction: in
+    protocol: tcp
+    state: present
+    enabled: true
+  when: win_generation == 'win2025'

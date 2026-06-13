@@ -1,0 +1,83 @@
+---
+# ==============================================================================
+# Developer / QA Self-Service — Force an immediate ArgoCD application sync
+#
+# Persona:  Developers / QA (Rundeck RBAC: self-service)
+# Purpose:  Bypass ArgoCD's polling interval and force an immediate sync of a
+#           specific application/namespace for rapid test iteration. Read-bounded
+#           to the caller's tenant/env ArgoCD project (enforced by the API token
+#           scope minted per project).
+#
+# Required extra_vars (Rundeck options):
+#   argocd_app        application name to sync (e.g. "abc-uat-payments")
+#   sync_prune        bool, default false (allow pruning of removed resources)
+#   sync_timeout      seconds to wait for Healthy/Synced (default 300)
+# ==============================================================================
+- name: "Trigger ArgoCD sync :: {{ argocd_app | default('?') }}"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    sync_prune: false
+    sync_timeout: 300
+  pre_tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - argocd_app is defined and argocd_app | length > 0
+          - argocd_server is defined
+        fail_msg: "argocd_app and an environment with argocd_server are required."
+        quiet: true
+
+  tasks:
+    - name: Sync and verify
+      block:
+        - name: Fetch a project-scoped ArgoCD token from Key Vault
+          ansible.builtin.set_fact:
+            _argocd_token: >-
+              {{ lookup('azure.azcollection.azure_keyvault_secret',
+                        argocd_app_project ~ '-argocd-token',
+                        vault_url=akv_vault_url,
+                        auth_source=akv_lookup_auth) }}
+          no_log: true
+
+        - name: "Sync :: POST to ArgoCD application sync API"
+          ansible.builtin.uri:
+            url: "https://{{ argocd_server }}/api/v1/applications/{{ argocd_app }}/sync"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ _argocd_token }}"
+            body_format: json
+            body:
+              prune: "{{ sync_prune | bool }}"
+              dryRun: false
+              strategy:
+                hook:
+                  force: false
+            status_code: [200]
+          no_log: true
+
+        - name: "Verify :: poll until the app is Synced + Healthy"
+          ansible.builtin.uri:
+            url: "https://{{ argocd_server }}/api/v1/applications/{{ argocd_app }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ _argocd_token }}"
+            status_code: [200]
+            return_content: true
+          register: _app
+          retries: "{{ (sync_timeout | int // 10) | int }}"
+          delay: 10
+          until: >-
+            _app.json.status.sync.status == 'Synced' and
+            _app.json.status.health.status == 'Healthy'
+          no_log: true
+
+        - name: Report sync result
+          ansible.builtin.debug:
+            msg: "{{ argocd_app }} is Synced & Healthy (revision {{ _app.json.status.sync.revision | default('n/a') | truncate(12, true, '') }})."
+
+      always:
+        - name: Scrub ArgoCD token
+          ansible.builtin.set_fact:
+            _argocd_token: null

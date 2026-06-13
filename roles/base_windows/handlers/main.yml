@@ -1,0 +1,10 @@
+---
+# Handlers for base_windows. TLS SCHANNEL/.NET changes only take effect after a
+# reboot; we batch the reboot at the end of the play and only when notified.
+- name: reboot windows for tls
+  ansible.windows.win_reboot:
+    msg: "Rebooting to apply TLS 1.2 SCHANNEL/.NET changes (Ansible base_windows)."
+    reboot_timeout: 1200
+    post_reboot_delay: 30
+  # Skip the disruptive reboot during compliance/check runs.
+  when: not ansible_check_mode

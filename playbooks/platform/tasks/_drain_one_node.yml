@@ -1,0 +1,84 @@
+---
+# ==============================================================================
+# Included per-node: cordon -> drain -> reboot underlying VMSS instance ->
+# wait Ready -> uncordon -> verify. Looped with loop_var `node_name`.
+# Any failure here aborts the loop (we never proceed to the next node with a
+# cordoned/unhealthy node left behind — `always` uncordons defensively).
+# ==============================================================================
+- name: "[{{ node_name }}] Cordon (mark unschedulable)"
+  kubernetes.core.k8s_drain:
+    kubeconfig: "{{ _kctmp.path }}"
+    name: "{{ node_name }}"
+    state: cordon
+
+- name: "[{{ node_name }}] Drain — evict pods, honour PodDisruptionBudgets"
+  kubernetes.core.k8s_drain:
+    kubeconfig: "{{ _kctmp.path }}"
+    name: "{{ node_name }}"
+    state: drain
+    delete_options:
+      delete_emptydir_data: true
+      ignore_daemonsets: true
+      grace_period: "{{ drain_grace_period }}"
+      wait_timeout: "{{ drain_timeout }}"
+  register: _drain
+  retries: 2
+  delay: 15
+  until: _drain is succeeded
+
+- name: "[{{ node_name }}] Resolve backing VMSS instance from node provider ID"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ _kctmp.path }}"
+    kind: Node
+    name: "{{ node_name }}"
+  register: _node_obj
+
+# providerID looks like: azure:///subscriptions/.../virtualMachineScaleSets/<vmss>/virtualMachines/<id>
+- name: "[{{ node_name }}] Parse VMSS name and instance id"
+  ansible.builtin.set_fact:
+    _vmss_name: "{{ _node_obj.resources[0].spec.providerID | regex_search('virtualMachineScaleSets/([^/]+)', '\\1') | first }}"
+    _vmss_instance: "{{ _node_obj.resources[0].spec.providerID | regex_search('virtualMachines/([^/]+)', '\\1') | first }}"
+
+- name: "[{{ node_name }}] Reboot the VMSS instance for OS patching"
+  ansible.builtin.command:
+    argv:
+      - az
+      - vmss
+      - restart
+      - "--resource-group"
+      - "{{ aks_resource_group }}"
+      - "--name"
+      - "{{ _vmss_name }}"
+      - "--instance-ids"
+      - "{{ _vmss_instance }}"
+  register: _reboot
+  changed_when: _reboot.rc == 0
+
+- name: "[{{ node_name }}] Wait for node to report Ready again"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ _kctmp.path }}"
+    kind: Node
+    name: "{{ node_name }}"
+  register: _ready_check
+  retries: 30
+  delay: 20
+  until: >-
+    _ready_check.resources | length > 0 and
+    (_ready_check.resources[0].status.conditions
+      | selectattr('type', 'equalto', 'Ready')
+      | selectattr('status', 'equalto', 'True') | list | length) == 1
+
+- name: "[{{ node_name }}] Uncordon (return to service)"
+  kubernetes.core.k8s_drain:
+    kubeconfig: "{{ _kctmp.path }}"
+    name: "{{ node_name }}"
+    state: uncordon
+
+- name: "[{{ node_name }}] Post-verify: node Ready and schedulable"
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ _kctmp.path }}"
+    kind: Node
+    name: "{{ node_name }}"
+  register: _verify
+  failed_when: >-
+    _verify.resources[0].spec.unschedulable | default(false) | bool

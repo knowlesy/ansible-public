@@ -1,0 +1,142 @@
+---
+# ==============================================================================
+# Role: base_linux
+# Consistent baseline hardening + config across Ubuntu (apt), CentOS (yum/dnf)
+# and Arch (pacman). All distro branching keys off ansible_facts — never off
+# hostnames. Package names are normalised per-family so the rest of the role is
+# distro-agnostic.
+# ==============================================================================
+
+- name: Resolve distro-specific package names
+  ansible.builtin.set_fact:
+    _pkgs: >-
+      {{ {
+        'Debian': ['chrony', 'unattended-upgrades', 'auditd', 'ufw', 'openssh-server'],
+        'RedHat': ['chrony', 'dnf-automatic', 'audit', 'firewalld', 'openssh-server'],
+        'Archlinux': ['chrony', 'audit', 'ufw', 'openssh']
+      }[ansible_facts['os_family']] }}
+    _time_service: "chronyd"
+    _firewall_service: >-
+      {{ 'ufw' if ansible_facts['os_family'] in ['Debian', 'Archlinux'] else 'firewalld' }}
+
+# ------------------------------------------------------------------------------
+# Package installation — one task per package manager (idempotent modules)
+# ------------------------------------------------------------------------------
+- name: "Packages :: Ubuntu/Debian (apt)"
+  ansible.builtin.apt:
+    name: "{{ _pkgs }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: "Packages :: CentOS/RHEL (yum/dnf)"
+  ansible.builtin.dnf:
+    name: "{{ _pkgs }}"
+    state: present
+    update_cache: true
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: "Packages :: Arch (pacman)"
+  community.general.pacman:
+    name: "{{ _pkgs }}"
+    state: present
+    update_cache: true
+  when: ansible_facts['os_family'] == 'Archlinux'
+
+# ------------------------------------------------------------------------------
+# Time sync (chrony everywhere)
+# ------------------------------------------------------------------------------
+- name: "Time :: deploy chrony config with estate NTP servers"
+  ansible.builtin.template:
+    src: chrony.conf.j2
+    dest: /etc/chrony/chrony.conf
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "chronyd -p -f %s"
+  notify: restart chrony
+
+- name: "Time :: ensure chronyd is enabled and running"
+  ansible.builtin.systemd_service:
+    name: "{{ _time_service }}"
+    state: started
+    enabled: true
+
+# ------------------------------------------------------------------------------
+# DNS / resolv (push estate internal resolvers + search domains)
+# ------------------------------------------------------------------------------
+- name: "DNS :: configure systemd-resolved with internal resolvers"
+  ansible.builtin.template:
+    src: resolved.conf.j2
+    dest: /etc/systemd/resolved.conf.d/10-ansible.conf
+    mode: "0644"
+  notify: restart resolved
+
+# ------------------------------------------------------------------------------
+# Base hardening
+# ------------------------------------------------------------------------------
+- name: "Harden :: enforce key-based SSH (disable password + root login)"
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-ansible-hardening.conf
+    content: |
+      # {{ ansible_managed }}
+      PasswordAuthentication no
+      PermitRootLogin no
+      ChallengeResponseAuthentication no
+      X11Forwarding no
+      MaxAuthTries 4
+    mode: "0644"
+    validate: "sshd -t -f %s"
+  notify: restart sshd
+
+- name: "Harden :: enable pipelining-friendly sudo (no requiretty)"
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/10-ansible-no-requiretty
+    content: "Defaults:ansible !requiretty\n"
+    mode: "0440"
+    validate: "visudo -cf %s"
+
+- name: "Harden :: ensure auditd is enabled (audit trail for ISO 27001)"
+  ansible.builtin.systemd_service:
+    name: auditd
+    state: started
+    enabled: true
+  # auditd unit name is consistent; package differs (audit vs auditd) handled above.
+
+- name: "Harden :: apply baseline sysctl"
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_set: true
+    reload: true
+  loop: "{{ base_linux_sysctl | dict2items }}"
+  vars:
+    base_linux_sysctl:
+      net.ipv4.conf.all.rp_filter: "1"
+      net.ipv4.tcp_syncookies: "1"
+      kernel.randomize_va_space: "2"
+
+# ------------------------------------------------------------------------------
+# Firewall (family-appropriate, default-deny inbound with SSH allowed)
+# ------------------------------------------------------------------------------
+- name: "Firewall :: ensure service is running"
+  ansible.builtin.systemd_service:
+    name: "{{ _firewall_service }}"
+    state: started
+    enabled: true
+
+- name: "Firewall :: allow SSH (firewalld)"
+  ansible.posix.firewalld:
+    service: ssh
+    permanent: true
+    immediate: true
+    state: enabled
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: "Firewall :: allow SSH + default-deny (ufw)"
+  community.general.ufw:
+    rule: allow
+    name: OpenSSH
+  when: ansible_facts['os_family'] in ['Debian', 'Archlinux']

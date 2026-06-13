@@ -1,0 +1,90 @@
+---
+# ==============================================================================
+# Platform Engineering — Cordon, drain, reboot & uncordon AKS worker nodes
+#
+# Persona:  Platform Engineering (Rundeck RBAC: platform-admins)
+# Purpose:  Safe OS-level patching of AKS worker nodes, one (or N%) at a time:
+#             cordon -> drain (evict pods, respect PDBs) -> reboot -> wait Ready
+#             -> uncordon -> verify. Fails the batch if any node won't return.
+#
+# Runs from the control node against the cluster's Kubernetes API + the Azure
+# VMSS reboot API. Targets are derived from the dynamic inventory's AKS role.
+#
+# Required extra_vars (Rundeck options):
+#   aks_cluster_name, aks_resource_group
+#   node_batch          (default "1" -> one node at a time; accepts "25%")
+#   drain_confirm       must equal "DRAIN {{ aks_cluster_name }}"
+# ==============================================================================
+- name: "AKS node drain & reboot :: {{ aks_cluster_name | default('?') }}"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    node_batch: "1"
+    drain_grace_period: 120
+    drain_timeout: "600s"
+  pre_tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - aks_cluster_name is defined
+          - aks_resource_group is defined
+          - drain_confirm == "DRAIN " ~ aks_cluster_name
+        fail_msg: >-
+          Set drain_confirm to 'DRAIN {{ aks_cluster_name | default('<cluster>') }}'
+          to authorise node drain/reboot.
+        quiet: true
+
+  tasks:
+    - name: Fetch cluster kubeconfig into memory
+      ansible.builtin.command:
+        argv:
+          - az
+          - aks
+          - get-credentials
+          - "--resource-group"
+          - "{{ aks_resource_group }}"
+          - "--name"
+          - "{{ aks_cluster_name }}"
+          - "--file"
+          - "-"
+      register: _kc
+      changed_when: false
+      no_log: true
+
+    - name: Write kubeconfig to a private tmpfile for kubectl/k8s module
+      ansible.builtin.tempfile:
+        state: file
+        suffix: ".kubeconfig"
+      register: _kctmp
+
+    - name: Persist kubeconfig (0600, control node only, cleaned up in always)
+      ansible.builtin.copy:
+        content: "{{ _kc.stdout }}"
+        dest: "{{ _kctmp.path }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Process nodes in safe batches
+      block:
+        - name: Enumerate Ready worker nodes
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ _kctmp.path }}"
+            kind: Node
+            label_selectors:
+              - "kubernetes.azure.com/mode!=system"
+          register: _nodes
+
+        - name: "Cordon / drain / reboot / uncordon (serialised, batch={{ node_batch }})"
+          ansible.builtin.include_tasks: tasks/_drain_one_node.yml
+          loop: "{{ _nodes.resources | map(attribute='metadata.name') | list }}"
+          loop_control:
+            loop_var: node_name
+            label: "{{ node_name }}"
+
+      always:
+        - name: Remove temporary kubeconfig
+          ansible.builtin.file:
+            path: "{{ _kctmp.path }}"
+            state: absent
+          when: _kctmp.path is defined

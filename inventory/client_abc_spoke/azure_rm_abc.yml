@@ -1,0 +1,79 @@
+---
+# ==============================================================================
+# Azure dynamic inventory — Tenant ABC (Spoke)
+#
+# Plugin: azure.azcollection.azure_rm
+# Filename MUST end in `azure_rm.{yml,yaml}` (or `.azure_rm.yml`) so the plugin
+# auto-loads. Discover hosts straight from Azure Resource Manager — never
+# hardcode IPs. Hosts are grouped purely from the estate tag taxonomy:
+#   Tenant, Environment, Role, OS
+#
+# Auth: Managed Identity on the Rundeck runner (auth_source: msi). The runner's
+# identity is granted Reader on the ABC spoke subscription only, enforcing the
+# tenant boundary at the Azure RBAC layer.
+# ==============================================================================
+plugin: azure.azcollection.azure_rm
+
+# --- Scope: ABC spoke subscription(s) only -----------------------------------
+auth_source: msi
+include_vm_resource_groups:
+  - "*"                         # all RGs in the authorised subscription
+include_vmss_resource_groups:
+  - "*"
+
+# Restrict discovery to the ABC spoke subscription. The runner identity should
+# only have rights here, but we also scope explicitly as defence-in-depth.
+subscriptions:
+  - "{{ lookup('env', 'AZURE_SUBSCRIPTION_ID_ABC') }}"
+
+# Use the VM 'name' tag (computer name) as the Ansible inventory hostname.
+plain_host_names: true
+# Exclude powered-off/unmanaged hosts handled by conditional_groups below.
+
+# --- hostvar_expressions: pick the right connection address & creds ----------
+# Always connect over the private (spoke) IP — these hosts have no public IP.
+hostvar_expressions:
+  ansible_host: "private_ipv4_addresses | first"
+  # OS drives the connection plugin: WinRM for Windows, SSH for Linux.
+  ansible_connection: >-
+    ('winrm' if (tags.OS | default('') | lower is search('windows'))
+     else 'ssh')
+
+# --- conditional_groups: OS family + lifecycle state -------------------------
+# Boolean expressions evaluated per host; host joins the group when true.
+conditional_groups:
+  os_windows: "tags.OS | default('') | lower is search('windows')"
+  os_linux: "tags.OS | default('') | lower is search('linux') or tags.OS | default('') | lower is search('ubuntu') or tags.OS | default('') | lower is search('centos') or tags.OS | default('') | lower is search('arch')"
+  # Legacy Windows 2012 fleet — targeted separately for TLS/migration work.
+  os_windows_2012: "tags.OS | default('') | lower is search('2012')"
+  windows_2025: "tags.OS | default('') | lower is search('2025')"
+  # Only operate on running VMs by default.
+  state_running: "powerstate == 'running'"
+
+# --- keyed_groups: the four-pillar tag taxonomy ------------------------------
+# Produces deterministic group names like tenant_abc, env_uat01, role_nginx,
+# os_ubuntu. force_valid_group_names=always (ansible.cfg) sanitises any oddities.
+keyed_groups:
+  - key: tags.Tenant | default('untagged')
+    prefix: tenant
+    separator: "_"
+  - key: tags.Environment | default('untagged')
+    prefix: env
+    separator: "_"
+  - key: tags.Role | default('untagged')
+    prefix: role
+    separator: "_"
+  - key: tags.OS | default('untagged')
+    prefix: os
+    separator: "_"
+  - key: location
+    prefix: region
+    separator: "_"
+
+# --- Fail loudly on untagged hosts -------------------------------------------
+# Hosts missing the required taxonomy land in *_untagged groups; a pre_task
+# assert in fleet playbooks fails the run so misconfigured VMs are caught early.
+
+# --- Caching (speeds repeated Rundeck runs; TTL from ansible.cfg [inventory]) -
+cache: true
+cache_plugin: jsonfile

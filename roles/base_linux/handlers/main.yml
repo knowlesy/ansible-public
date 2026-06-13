@@ -1,0 +1,15 @@
+---
+- name: restart chrony
+  ansible.builtin.systemd_service:
+    name: chronyd
+    state: restarted
+
+- name: restart resolved
+  ansible.builtin.systemd_service:
+    name: systemd-resolved
+    state: restarted
+
+- name: restart sshd
+  ansible.builtin.systemd_service:
+    name: "{{ 'ssh' if ansible_facts['os_family'] == 'Debian' else 'sshd' }}"
+    state: restarted

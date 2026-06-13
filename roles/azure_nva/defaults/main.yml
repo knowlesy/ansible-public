@@ -1,0 +1,18 @@
+---
+# Default forwarding firewall policy for the NVA. Override per-tenant in
+# group_vars. Spoke subnets allowed to transit through the hub NVA are listed in
+# nva_allowed_forwards (source -> destination CIDR pairs).
+nva_default_forward_policy: "DROP"
+
+# WAN/egress interface (toward Azure default route) and LAN/spoke interface.
+nva_wan_interface: "eth0"
+nva_lan_interface: "eth1"
+
+# Stateful forwarding allow-list. Each item permits established/related return
+# traffic automatically (conntrack); only the initiating direction is listed.
+nva_allowed_forwards:
+  - { src: "10.10.0.0/16", dst: "10.0.0.0/16", proto: "tcp", dport: "443" }   # spoke -> hub HTTPS
+  - { src: "10.10.0.0/16", dst: "10.0.0.4/32", proto: "udp", dport: "53" }    # spoke -> hub DNS
+
+# SNAT spoke traffic egressing to the internet via the NVA's WAN address.
+nva_enable_snat: true

@@ -1,0 +1,103 @@
+---
+# ==============================================================================
+# SRE — Targeted PostgreSQL VACUUM ANALYZE (performance remediation)
+#
+# Persona:  SRE / Operations (Rundeck RBAC: sre-operators)
+# Purpose:  Run VACUUM (ANALYZE) on specific tables/databases in response to
+#           performance-degradation alerts (bloat / stale planner stats).
+#           Credentials are fetched at runtime from Key Vault — never stored.
+#
+# Runs from the control node against Azure Database for PostgreSQL (managed),
+# so there is no host to SSH into; we connect over the network with
+# community.postgresql.
+#
+# Required extra_vars (Rundeck options):
+#   target_env        e.g. "uat" (selects connection vars via group_vars)
+#   target_database   database name to maintain
+#   target_tables     optional list; empty => whole-database VACUUM ANALYZE
+# ==============================================================================
+- name: "PostgreSQL maintenance :: {{ target_database | default('?') }}"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    target_tables: []
+  pre_tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - target_database is defined and target_database | length > 0
+          - postgres_host is defined
+        fail_msg: "target_database and an environment with postgres_host are required."
+        quiet: true
+
+  tasks:
+    - name: Run targeted maintenance
+      block:
+        - name: Fetch the maintenance role password from Key Vault
+          ansible.builtin.set_fact:
+            _pg_admin_pw: >-
+              {{ lookup('azure.azcollection.azure_keyvault_secret',
+                        'pg-maintenance-password',
+                        vault_url=akv_vault_url,
+                        auth_source=akv_lookup_auth) }}
+          no_log: true
+
+        - name: Capture pre-maintenance bloat/stats snapshot (for the run log)
+          community.postgresql.postgresql_query:
+            login_host: "{{ postgres_host }}"
+            login_user: "pgmaint@{{ postgres_host.split('.') | first }}"
+            login_password: "{{ _pg_admin_pw }}"
+            db: "{{ target_database }}"
+            ssl_mode: "{{ postgres_sslmode | default('require') }}"
+            query: >-
+              SELECT relname, n_dead_tup, last_autovacuum, last_analyze
+              FROM pg_stat_user_tables
+              WHERE n_dead_tup > 0
+              ORDER BY n_dead_tup DESC LIMIT 25;
+          register: _pre_stats
+          no_log: true        # rows may reveal schema detail
+
+        - name: "VACUUM ANALYZE :: specific tables"
+          community.postgresql.postgresql_query:
+            login_host: "{{ postgres_host }}"
+            login_user: "pgmaint@{{ postgres_host.split('.') | first }}"
+            login_password: "{{ _pg_admin_pw }}"
+            db: "{{ target_database }}"
+            ssl_mode: "{{ postgres_sslmode | default('require') }}"
+            autocommit: true          # VACUUM cannot run in a transaction block
+            query: "VACUUM (ANALYZE, VERBOSE) {{ item }};"
+          loop: "{{ target_tables }}"
+          loop_control:
+            label: "{{ item }}"
+          when: target_tables | length > 0
+
+        - name: "VACUUM ANALYZE :: whole database (no tables specified)"
+          community.postgresql.postgresql_query:
+            login_host: "{{ postgres_host }}"
+            login_user: "pgmaint@{{ postgres_host.split('.') | first }}"
+            login_password: "{{ _pg_admin_pw }}"
+            db: "{{ target_database }}"
+            ssl_mode: "{{ postgres_sslmode | default('require') }}"
+            autocommit: true
+            query: "VACUUM (ANALYZE);"
+          when: target_tables | length == 0
+
+        - name: Report maintenance summary to ELK
+          ansible.builtin.uri:
+            url: "{{ elk_endpoint }}/{{ elk_index_prefix }}-dbmaint/_doc"
+            method: POST
+            body_format: json
+            body:
+              event: "pg_vacuum_analyze"
+              database: "{{ target_database }}"
+              tables: "{{ target_tables }}"
+              dead_tuples_before: "{{ _pre_stats.query_result | default([]) | length }}"
+              timestamp: "{{ now(utc=true).isoformat() }}"
+            status_code: [200, 201]
+          failed_when: false
+
+      always:
+        - name: Scrub credential from memory
+          ansible.builtin.set_fact:
+            _pg_admin_pw: null

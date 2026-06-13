@@ -1,0 +1,102 @@
+---
+# ==============================================================================
+# SRE — Linux NVA route management (add/remove CIDR routes) with validation
+#
+# Persona:  SRE / Operations (Rundeck RBAC: sre-operators)
+# Purpose:  Add or remove static routes on the Linux Network Virtual Appliances
+#           with STRICT pre- and post-validation. A bad route on an NVA can
+#           black-hole an entire spoke, so every change is bracketed by
+#           connectivity checks and is fully reversible.
+#
+# Required extra_vars (Rundeck options):
+#   route_action     "add" | "remove"
+#   route_cidr       e.g. "10.50.0.0/16"
+#   route_gateway    next-hop IP (required for add)
+#   validate_target  IP to ping through the NVA to prove forwarding still works
+# ==============================================================================
+- name: "NVA route {{ route_action | default('?') }} :: {{ route_cidr | default('?') }}"
+  hosts: role_nva
+  become: true
+  gather_facts: true
+  serial: 1                      # one NVA at a time — never blackhole in parallel
+  any_errors_fatal: true
+  vars:
+    route_action: "add"
+  pre_tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - route_action in ['add', 'remove']
+          - route_cidr is defined and route_cidr is match('^[0-9.]+/[0-9]+$')
+          - (route_action == 'remove') or (route_gateway is defined)
+        fail_msg: "Provide route_action (add|remove), a valid route_cidr, and route_gateway for add."
+        quiet: true
+
+  tasks:
+    - name: Managed route change (validated + reversible)
+      block:
+        # --- PRE-VALIDATION ---------------------------------------------------
+        - name: "PRE :: capture current routing table"
+          ansible.builtin.command: ip route show
+          register: _pre_routes
+          changed_when: false
+
+        - name: "PRE :: prove forwarding works before we touch anything"
+          ansible.builtin.command: "ping -c 3 -W 2 {{ validate_target }}"
+          register: _pre_ping
+          changed_when: false
+          failed_when: _pre_ping.rc != 0
+          when: validate_target is defined
+
+        # --- CHANGE -----------------------------------------------------------
+        - name: "ADD :: install persistent route via iproute2"
+          ansible.builtin.command:
+            argv: ["ip", "route", "replace", "{{ route_cidr }}", "via", "{{ route_gateway }}"]
+          when: route_action == 'add'
+          register: _add
+          changed_when: _add.rc == 0
+
+        - name: "REMOVE :: delete route via iproute2"
+          ansible.builtin.command:
+            argv: ["ip", "route", "del", "{{ route_cidr }}"]
+          when: route_action == 'remove'
+          register: _del
+          # rc 2 == "No such process" (route already gone) -> idempotent success
+          changed_when: _del.rc == 0
+          failed_when: _del.rc not in [0, 2]
+
+        - name: "PERSIST :: write route to netplan/network-scripts for reboot survival"
+          ansible.builtin.template:
+            src: ../templates/nva-routes.j2
+            dest: /etc/networkd-dispatcher/routable.d/50-ansible-routes.sh
+            mode: "0755"
+          notify: reload networkd
+
+        # --- POST-VALIDATION --------------------------------------------------
+        - name: "POST :: re-verify forwarding still works after the change"
+          ansible.builtin.command: "ping -c 3 -W 2 {{ validate_target }}"
+          register: _post_ping
+          changed_when: false
+          failed_when: _post_ping.rc != 0
+          when: validate_target is defined
+
+      rescue:
+        - name: "ROLLBACK :: restore the route we removed/added"
+          ansible.builtin.command:
+            argv: >-
+              {{ ['ip','route','del',route_cidr] if route_action == 'add'
+                 else ['ip','route','replace',route_cidr,'via',route_gateway] }}
+          changed_when: true
+          failed_when: false
+
+        - name: Abort the run after rollback
+          ansible.builtin.fail:
+            msg: >-
+              Route change failed post-validation on {{ inventory_hostname }};
+              automatically rolled back. Investigate before retrying.
+
+  handlers:
+    - name: reload networkd
+      ansible.builtin.systemd_service:
+        name: systemd-networkd
+        state: reloaded

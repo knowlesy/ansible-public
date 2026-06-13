@@ -1,0 +1,68 @@
+---
+# ==============================================================================
+# Ansible collection dependencies for the Azure Hub/Spoke GitOps estate.
+#
+# Install with:
+#   ansible-galaxy collection install -r collections/requirements.yml -p ./collections
+#
+# Versions are pinned (>= floor, < next-major ceiling) for reproducible Rundeck
+# execution. Bump deliberately via PR; never float to `latest`.
+# ==============================================================================
+collections:
+  # --- Azure: VMs, AKS, Key Vault, Service Bus, Storage, dynamic inventory ----
+  - name: azure.azcollection
+    version: ">=3.0.0,<4.0.0"
+
+  # --- Kubernetes / AKS in-cluster operations + ArgoCD bootstrap --------------
+  - name: kubernetes.core
+    version: ">=5.0.0,<6.0.0"
+
+  # --- Windows fleet (2012 legacy + 2025): registry, services, OpenSSH --------
+  - name: ansible.windows
+    version: ">=2.5.0,<3.0.0"
+  - name: community.windows
+    version: ">=2.3.0,<3.0.0"
+  # Domain join / Entra-backed AD operations for Windows 2025 bootstrap.
+  - name: microsoft.ad
+    version: ">=1.7.0,<2.0.0"
+
+  # --- Databases & messaging --------------------------------------------------
+  - name: community.postgresql
+    version: ">=3.4.0,<4.0.0"
+  - name: community.mongodb
+    version: ">=1.7.0,<2.0.0"
+
+  # --- Linux fleet: cross-distro packages, hardening primitives, general utils-
+  - name: ansible.posix
+    version: ">=1.5.0,<2.0.0"
+  - name: community.general
+    version: ">=9.0.0,<11.0.0"
+  - name: community.crypto
+    version: ">=2.20.0,<3.0.0"
+
+  # --- HTTP/REST helpers used for ELK / Kibana / ArgoCD API calls -------------
+  - name: ansible.utils
+    version: ">=5.1.0,<6.0.0"
+
+  # ============================================================================
+  # Phase 7 — CIS Level 1 hardening (ISO 27001 / security baselines)
+  # devsec.hardening provides idempotent CIS-aligned roles for OS/SSH/nginx.
+  # ansible-lockdown roles are pulled directly from GitHub (CIS benchmark roles).
+  # ============================================================================
+  - name: devsec.hardening
+    version: ">=10.0.0,<11.0.0"
+
+roles:
+  # Ansible-Lockdown CIS benchmark roles (audit + remediation, tag-gated to L1).
+  - name: ansible-lockdown.ubuntu_22_cis
+    src: https://github.com/ansible-lockdown/UBUNTU22-CIS.git
+    scm: git
+    version: "devel"
+  - name: ansible-lockdown.rhel_9_cis
+    src: https://github.com/ansible-lockdown/RHEL9-CIS.git
+    scm: git
+    version: "devel"
+  - name: ansible-lockdown.windows_2022_cis
+    src: https://github.com/ansible-lockdown/Windows-2022-CIS.git
+    scm: git
+    version: "devel"

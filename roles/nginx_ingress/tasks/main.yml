@@ -1,0 +1,116 @@
+---
+# ==============================================================================
+# Role: nginx_ingress
+# Configure Nginx as a TLS reverse proxy whose certificate + key are fetched
+# DIRECTLY FROM AZURE KEY VAULT INTO MEMORY at run time. The secret material
+# never touches the Git repository and never lands on disk in cleartext:
+#   * The cert/key are read with azure_rm_keyvaultsecret_info into a no_log fact.
+#   * They are written only to an in-memory tmpfs mount (ramfs), 0600, root-only.
+#   * The fact is scrubbed in an always block.
+#
+# This is the pattern for hosts that can use a Managed Identity. (Legacy Windows
+# 2012, which cannot, uses the lookup-plus-inject variant — see
+# playbooks AKV injection notes.)
+#
+# Required vars (typically from group_vars):
+#   nginx_akv_url            Key Vault URL holding the cert
+#   nginx_cert_secret_name   secret name for the PEM certificate chain
+#   nginx_key_secret_name    secret name for the private key
+#   nginx_server_name        vhost server_name
+#   nginx_upstream           upstream backend (host:port)
+# ==============================================================================
+
+- name: Validate required inputs
+  ansible.builtin.assert:
+    that:
+      - nginx_akv_url is defined
+      - nginx_cert_secret_name is defined
+      - nginx_key_secret_name is defined
+      - nginx_server_name is defined
+      - nginx_upstream is defined
+    fail_msg: "nginx_ingress requires AKV url, cert/key secret names, server_name and upstream."
+    quiet: true
+
+- name: Ensure nginx is installed
+  ansible.builtin.package:
+    name: nginx
+    state: present
+
+# ------------------------------------------------------------------------------
+# tmpfs-backed secret directory: cert material lives in RAM, never on disk.
+# ------------------------------------------------------------------------------
+- name: Create an in-memory (ramfs) mount for TLS material
+  ansible.posix.mount:
+    path: /etc/nginx/tls-inmem
+    src: ramfs
+    fstype: ramfs
+    opts: "size=1m,mode=0700"
+    state: mounted
+  # ramfs (not tmpfs) so contents can never be swapped to disk.
+
+- name: Configure nginx TLS reverse proxy (cert + key fetched in memory)
+  block:
+    # -------------------------------------------------------------------------
+    # Fetch the certificate chain and private key from Key Vault. with_secrets
+    # returns the value in memory; we mark the whole block no_log.
+    # -------------------------------------------------------------------------
+    - name: Fetch TLS certificate chain from Key Vault
+      azure.azcollection.azure_rm_keyvaultsecret_info:
+        auth_source: "{{ akv_lookup_auth | default('msi') }}"
+        vault_uri: "{{ nginx_akv_url }}"
+        name: "{{ nginx_cert_secret_name }}"
+      register: _cert_secret
+      no_log: true
+
+    - name: Fetch TLS private key from Key Vault
+      azure.azcollection.azure_rm_keyvaultsecret_info:
+        auth_source: "{{ akv_lookup_auth | default('msi') }}"
+        vault_uri: "{{ nginx_akv_url }}"
+        name: "{{ nginx_key_secret_name }}"
+      register: _key_secret
+      no_log: true
+
+    - name: Write certificate chain to the in-memory mount (root-only, 0600)
+      ansible.builtin.copy:
+        content: "{{ _cert_secret.secrets[0].secret }}"
+        dest: /etc/nginx/tls-inmem/server.crt
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: reload nginx
+
+    - name: Write private key to the in-memory mount (root-only, 0600)
+      ansible.builtin.copy:
+        content: "{{ _key_secret.secrets[0].secret }}"
+        dest: /etc/nginx/tls-inmem/server.key
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: reload nginx
+
+    - name: Deploy the reverse-proxy vhost (references in-memory cert paths)
+      ansible.builtin.template:
+        src: reverse-proxy.conf.j2
+        dest: "/etc/nginx/conf.d/{{ nginx_server_name }}.conf"
+        owner: root
+        group: root
+        mode: "0644"
+        validate: "nginx -t -c /etc/nginx/nginx.conf"
+      notify: reload nginx
+
+    - name: Ensure nginx is enabled and running
+      ansible.builtin.systemd_service:
+        name: nginx
+        state: started
+        enabled: true
+
+  always:
+    # The cert/key are now loaded into the running nginx master process. We keep
+    # them on the ramfs mount (lost on reboot, re-fetched by the next run) but
+    # scrub them from Ansible's in-memory facts immediately.
+    - name: Scrub certificate material from Ansible facts
+      ansible.builtin.set_fact:
+        _cert_secret: null
+        _key_secret: null

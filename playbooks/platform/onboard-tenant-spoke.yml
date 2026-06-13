@@ -1,0 +1,230 @@
+---
+# ==============================================================================
+# Platform Engineering — Onboard a new tenant spoke environment
+#
+# Persona:  Platform Engineering (Rundeck RBAC: platform-admins)
+# Purpose:  Bootstrap a brand-new spoke env end-to-end:
+#             1. Validate inputs & resolve secrets from Key Vault (in-memory).
+#             2. Phased Terraform-style deploy via ArgoCD as the apply engine:
+#                deploy X (foundation) -> deploy Y (platform) -> modify X to
+#                enable Z (app wiring) once Y is healthy.
+#             3. Configure ELK log forwarders for the new env.
+#             4. Register the new AKS cluster with ArgoCD.
+#             5. Populate downstream config repos with the new env definitions.
+#
+# This playbook runs from the control node (localhost) and talks to Azure /
+# ArgoCD / GitHub APIs. It is intentionally orchestration-only — in-cluster app
+# state is owned by ArgoCD, not by direct kubectl applies.
+#
+# Required extra_vars (passed by Rundeck options):
+#   new_tenant            e.g. "abc"
+#   new_env               e.g. "uat06"
+#   azure_location        e.g. "uksouth"
+#   onboard_confirm       must equal "ONBOARD {{ new_tenant }}/{{ new_env }}"
+# ==============================================================================
+- name: "Onboard tenant spoke :: {{ new_tenant | default('?') }}/{{ new_env | default('?') }}"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    onboard_repos:
+      - "contoso/argocd-apps"
+      - "contoso/inventory-config"
+      - "contoso/elk-pipelines"
+  pre_tasks:
+    - name: Assert all required onboarding inputs are present
+      ansible.builtin.assert:
+        that:
+          - new_tenant is defined and new_tenant | length > 0
+          - new_env is defined and new_env | length > 0
+          - azure_location is defined and azure_location | length > 0
+        fail_msg: "new_tenant, new_env and azure_location are mandatory."
+        quiet: true
+
+    - name: Require explicit confirmation token (guards accidental onboarding)
+      ansible.builtin.assert:
+        that:
+          - onboard_confirm == "ONBOARD " ~ new_tenant ~ "/" ~ new_env
+        fail_msg: >-
+          Refusing to onboard. Set onboard_confirm to
+          'ONBOARD {{ new_tenant }}/{{ new_env }}' to proceed.
+        quiet: true
+
+  tasks:
+    - name: Onboard spoke (guarded orchestration)
+      block:
+        # ---------------------------------------------------------------------
+        # Step 0 — resolve onboarding credentials from Key Vault (in memory)
+        # ---------------------------------------------------------------------
+        - name: Fetch GitHub automation PAT from Key Vault
+          ansible.builtin.set_fact:
+            _github_token: >-
+              {{ lookup('azure.azcollection.azure_keyvault_secret',
+                        'github-automation-pat',
+                        vault_url=akv_hub_vault_url,
+                        auth_source=akv_lookup_auth) }}
+          no_log: true
+
+        # ---------------------------------------------------------------------
+        # Step 1 — Foundation resource group (deploy X)
+        # ---------------------------------------------------------------------
+        - name: "Deploy X :: foundation resource group"
+          azure.azcollection.azure_rm_resourcegroup:
+            auth_source: "{{ azure_auth_source }}"
+            name: "rg-{{ new_tenant }}-{{ new_env }}"
+            location: "{{ azure_location }}"
+            tags: >-
+              {{ standard_tags | combine({
+                   'Tenant': new_tenant,
+                   'Environment': new_env,
+                   'Role': 'foundation' }) }}
+          register: _rg
+
+        # ---------------------------------------------------------------------
+        # Step 2 — Platform layer: AKS cluster (deploy Y)
+        # ---------------------------------------------------------------------
+        - name: "Deploy Y :: AKS cluster for the new spoke"
+          azure.azcollection.azure_rm_aks:
+            auth_source: "{{ azure_auth_source }}"
+            resource_group: "{{ _rg.state.id | regex_replace('.*/', '') }}"
+            name: "aks-{{ new_tenant }}-{{ new_env }}-01"
+            location: "{{ azure_location }}"
+            dns_prefix: "{{ new_tenant }}{{ new_env }}"
+            kubernetes_version: "{{ aks_target_version | default(omit) }}"
+            agent_pool_profiles:
+              - name: "system"
+                count: 3
+                vm_size: "Standard_D4s_v5"
+                mode: "System"
+            identity:
+              type: "SystemAssigned"
+            tags: >-
+              {{ standard_tags | combine({
+                   'Tenant': new_tenant,
+                   'Environment': new_env,
+                   'Role': 'aks' }) }}
+          register: _aks
+
+        - name: Wait for AKS control plane to report Succeeded
+          azure.azcollection.azure_rm_aks_info:
+            auth_source: "{{ azure_auth_source }}"
+            resource_group: "rg-{{ new_tenant }}-{{ new_env }}"
+            name: "aks-{{ new_tenant }}-{{ new_env }}-01"
+          register: _aks_info
+          retries: 30
+          delay: 20
+          until: >-
+            _aks_info.aks | length > 0 and
+            _aks_info.aks[0].provisioning_state == 'Succeeded'
+
+        # ---------------------------------------------------------------------
+        # Step 3 — Retrieve kubeconfig (in memory) & register with ArgoCD
+        # ---------------------------------------------------------------------
+        - name: Fetch AKS admin credentials (kubeconfig kept in memory only)
+          ansible.builtin.command:
+            argv:
+              - az
+              - aks
+              - get-credentials
+              - "--resource-group"
+              - "rg-{{ new_tenant }}-{{ new_env }}"
+              - "--name"
+              - "aks-{{ new_tenant }}-{{ new_env }}-01"
+              - "--file"
+              - "-"            # emit to stdout, never write to disk
+          register: _kubeconfig
+          changed_when: false
+          no_log: true
+
+        - name: "Register cluster :: add new AKS to ArgoCD"
+          ansible.builtin.uri:
+            url: "https://{{ argocd_hub_server }}/api/v1/clusters"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ _argocd_token }}"
+            body_format: json
+            body:
+              name: "{{ new_tenant }}-{{ new_env }}"
+              server: "{{ _aks_info.aks[0].fqdn | default('') }}"
+            status_code: [200, 201, 409]   # 409 = already registered (idempotent)
+          vars:
+            _argocd_token: >-
+              {{ lookup('azure.azcollection.azure_keyvault_secret',
+                        'argocd-hub-api-token',
+                        vault_url=akv_hub_vault_url,
+                        auth_source=akv_lookup_auth) }}
+          no_log: true
+
+        # ---------------------------------------------------------------------
+        # Step 4 — Configure ELK log forwarder pipeline for the new env
+        # ---------------------------------------------------------------------
+        - name: "Configure ELK :: create ingest pipeline for new env"
+          ansible.builtin.uri:
+            url: "{{ elk_endpoint }}/_ingest/pipeline/{{ new_tenant }}-{{ new_env }}-logs"
+            method: PUT
+            body_format: json
+            body:
+              description: "Log forwarder pipeline for {{ new_tenant }}/{{ new_env }}"
+              processors:
+                - set:
+                    field: "tenant"
+                    value: "{{ new_tenant }}"
+                - set:
+                    field: "environment"
+                    value: "{{ new_env }}"
+            status_code: [200, 201]
+            validate_certs: true
+
+        # ---------------------------------------------------------------------
+        # Step 5 — Modify X to enable Z: populate downstream config repos
+        # (this is the "deploy X then Y then modify X to deploy Z" wiring step —
+        #  once the platform is healthy, app definitions are committed so ArgoCD
+        #  picks them up and deploys the application layer).
+        # ---------------------------------------------------------------------
+        - name: "Modify X / deploy Z :: scaffold env config in downstream repos"
+          ansible.builtin.uri:
+            url: "https://api.github.com/repos/{{ item }}/dispatches"
+            method: POST
+            headers:
+              Authorization: "token {{ _github_token }}"
+              Accept: "application/vnd.github+json"
+            body_format: json
+            body:
+              event_type: "scaffold-env"
+              client_payload:
+                tenant: "{{ new_tenant }}"
+                environment: "{{ new_env }}"
+                aks_cluster: "aks-{{ new_tenant }}-{{ new_env }}-01"
+                argocd_project: "{{ new_tenant }}-{{ new_env }}"
+            status_code: [204]
+          loop: "{{ onboard_repos }}"
+          loop_control:
+            label: "{{ item }}"
+          no_log: true
+
+      rescue:
+        - name: Report onboarding failure to ELK
+          ansible.builtin.uri:
+            url: "{{ elk_endpoint }}/{{ elk_index_prefix }}-onboarding/_doc"
+            method: POST
+            body_format: json
+            body:
+              event: "tenant_onboard_failed"
+              tenant: "{{ new_tenant }}"
+              environment: "{{ new_env }}"
+              failed_task: "{{ ansible_failed_task.name | default('unknown') }}"
+              error: "{{ ansible_failed_result.msg | default('see Rundeck log') }}"
+              timestamp: "{{ now(utc=true).isoformat() }}"
+            status_code: [200, 201]
+          # Best-effort telemetry; don't mask the original failure.
+          failed_when: false
+
+        - name: Re-raise so Rundeck marks the job failed
+          ansible.builtin.fail:
+            msg: "Onboarding failed at: {{ ansible_failed_task.name | default('unknown') }}"
+
+      always:
+        - name: Scrub in-memory secrets
+          ansible.builtin.set_fact:
+            _github_token: null
+            _kubeconfig: null

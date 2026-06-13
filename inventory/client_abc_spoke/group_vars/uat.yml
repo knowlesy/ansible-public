@@ -1,0 +1,51 @@
+---
+# ==============================================================================
+# Variable overrides for ABC tenant UAT environments (env_uat01 .. env_uat05).
+#
+# Place this file so it maps to the dynamic groups produced by the azure_rm
+# plugin. To apply to all five UAT envs, this repo uses a `constructed`-style
+# convention: the fleet playbooks add hosts in env_uat0[1-5] to a composed
+# `uat` group (see playbooks' group_by), and these vars attach to that group.
+#
+# UAT is non-production: relaxed timeouts, verbose logging, sanitised data only.
+# ==============================================================================
+
+# --- Environment classification ----------------------------------------------
+env_class: "uat"
+env_is_production: false
+change_window_required: false          # UAT changes don't need a CAB window
+
+# --- Per-tenant Key Vault (ABC spoke) ----------------------------------------
+# Overrides the hub default in group_vars/all.yml.
+akv_vault_url: "https://kv-abc-uat.vault.azure.net"
+
+# --- Logging: UAT ships DEBUG-level by default for faster QA triage ----------
+app_log_level: "debug"
+elk_index_prefix: "ansible-automation-uat"
+# Shorter retention for noisy UAT logs (enforced via ILM in ELK playbooks).
+elk_ilm_policy: "uat-7d-delete"
+
+# --- Database targets (UAT instances) ----------------------------------------
+postgres_host: "pg-abc-uat.postgres.database.azure.com"
+postgres_port: 5432
+postgres_sslmode: "require"
+mongodb_uri_secret_name: "abc-uat-mongo-conn"   # resolved from akv_vault_url
+
+# --- AKS / ArgoCD (UAT cluster) ----------------------------------------------
+aks_cluster_name: "aks-abc-uat-01"
+aks_resource_group: "rg-abc-uat-aks"
+argocd_server: "argocd.abc-uat.aks.internal.contoso.net"
+argocd_app_project: "abc-uat"
+
+# --- Patching / maintenance behaviour ----------------------------------------
+# UAT tolerates more aggressive batching than prod for faster iteration.
+patch_serial_batch: "50%"
+patch_reboot_allowed: true
+patch_max_fail_percentage: 30
+
+# --- Nginx upstream defaults (UAT web tier) ----------------------------------
+nginx_drain_timeout_seconds: 30        # shorter graceful drain in UAT
+
+# --- Safety guardrails --------------------------------------------------------
+# Even in UAT, destructive jobs require explicit confirmation extra_vars.
+require_destructive_confirmation: true

@@ -1,0 +1,88 @@
+---
+# ==============================================================================
+# Developer / QA Self-Service — Seed external MongoDB with sanitised UAT data
+#
+# Persona:  Developers / QA (Rundeck RBAC: self-service)
+# Purpose:  Load a sanitised dataset into an external MongoDB instance for UAT
+#           testing. Hard-guarded so it can NEVER run against a production
+#           environment. Connection string comes from Key Vault.
+#
+# Required extra_vars (Rundeck options):
+#   target_env        must be a UAT env (asserted)
+#   dataset_name      logical dataset key, e.g. "orders-sanitised-v3"
+#   target_db         destination database name
+#   drop_existing     bool, default false (recreate collections first)
+# ==============================================================================
+- name: "Seed MongoDB test data :: {{ dataset_name | default('?') }} -> {{ target_db | default('?') }}"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    drop_existing: false
+  pre_tasks:
+    - name: Refuse to run outside UAT
+      ansible.builtin.assert:
+        that:
+          - env_class | default('') == 'uat'
+          - env_is_production | default(true) == false
+        fail_msg: "Test-data seeding is permitted in UAT environments only."
+        quiet: true
+
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - dataset_name is defined
+          - target_db is defined
+          - mongodb_uri_secret_name is defined
+        fail_msg: "dataset_name, target_db and a configured mongodb_uri_secret_name are required."
+        quiet: true
+
+  tasks:
+    - name: Seed sanitised dataset
+      block:
+        - name: Fetch MongoDB connection URI from Key Vault
+          ansible.builtin.set_fact:
+            _mongo_uri: >-
+              {{ lookup('azure.azcollection.azure_keyvault_secret',
+                        mongodb_uri_secret_name,
+                        vault_url=akv_vault_url,
+                        auth_source=akv_lookup_auth) }}
+          no_log: true
+
+        - name: Fetch the sanitised dataset manifest from blob storage
+          ansible.builtin.get_url:
+            url: "https://{{ org_name }}testdata.blob.core.windows.net/uat/{{ dataset_name }}.json"
+            dest: "/tmp/{{ dataset_name }}.json"
+            mode: "0600"
+          register: _dataset
+
+        - name: "Optionally drop existing collections (recreate clean)"
+          community.mongodb.mongodb_shell:
+            login_database: "{{ target_db }}"
+            connection_string: "{{ _mongo_uri }}"
+            eval: "db.getCollectionNames().forEach(function(c){ db[c].drop(); })"
+          when: drop_existing | bool
+          no_log: true
+
+        - name: Import sanitised documents
+          community.mongodb.mongodb_shell:
+            login_database: "{{ target_db }}"
+            connection_string: "{{ _mongo_uri }}"
+            eval: >-
+              JSON.parse(cat('/tmp/{{ dataset_name }}.json')).forEach(
+                function(doc){ db[doc._collection].insertOne(doc.data); })
+          no_log: true
+
+        - name: Report seed completion
+          ansible.builtin.debug:
+            msg: "Seeded '{{ dataset_name }}' into {{ target_db }} (drop_existing={{ drop_existing }})."
+
+      always:
+        - name: Remove the downloaded dataset and scrub the URI
+          ansible.builtin.file:
+            path: "/tmp/{{ dataset_name }}.json"
+            state: absent
+
+        - name: Scrub Mongo URI from memory
+          ansible.builtin.set_fact:
+            _mongo_uri: null

@@ -1,0 +1,107 @@
+---
+# ==============================================================================
+# SRE — Purge Azure Service Bus Dead-Letter Queue(s)
+#
+# Persona:  SRE / Operations (Rundeck RBAC: sre-operators)
+# Purpose:  Drain a DLQ during a message-processing incident. This is a
+#           DESTRUCTIVE operation (messages are discarded), so it is gated by an
+#           explicit confirmation token and supports check mode (counts only).
+#
+# There is no maintained Ansible module to receive/complete individual Service
+# Bus messages, so this uses a guarded, idempotent CLI invocation. Connection
+# string is pulled from Key Vault and never written to disk.
+#
+# Required extra_vars (Rundeck options):
+#   sb_namespace      e.g. "sb-abc-uat"
+#   sb_entity         queue or topic/subscription name
+#   sb_entity_type    "queue" | "subscription"
+#   sb_topic          required when sb_entity_type == "subscription"
+#   purge_confirm     must equal "PURGE {{ sb_namespace }}/{{ sb_entity }}"
+# ==============================================================================
+- name: "Purge Service Bus DLQ :: {{ sb_namespace | default('?') }}/{{ sb_entity | default('?') }}"
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    sb_entity_type: "queue"
+  pre_tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - sb_namespace is defined
+          - sb_entity is defined
+          - sb_entity_type in ['queue', 'subscription']
+          - (sb_entity_type == 'queue') or (sb_topic is defined)
+        fail_msg: "sb_namespace, sb_entity and a valid sb_entity_type are required."
+        quiet: true
+
+    - name: Require explicit purge confirmation (destructive)
+      ansible.builtin.assert:
+        that:
+          - purge_confirm == "PURGE " ~ sb_namespace ~ "/" ~ sb_entity
+        fail_msg: >-
+          Refusing to purge. Set purge_confirm to
+          'PURGE {{ sb_namespace }}/{{ sb_entity }}' to authorise.
+        quiet: true
+      when: not ansible_check_mode
+
+  tasks:
+    - name: Purge dead-letter queue
+      block:
+        - name: Fetch Service Bus connection string from Key Vault
+          ansible.builtin.set_fact:
+            _sb_conn: >-
+              {{ lookup('azure.azcollection.azure_keyvault_secret',
+                        sb_namespace ~ '-conn',
+                        vault_url=akv_vault_url,
+                        auth_source=akv_lookup_auth) }}
+          no_log: true
+
+        - name: "Count DLQ messages (always runs, incl. --check)"
+          ansible.builtin.command:
+            argv:
+              - az
+              - servicebus
+              - "{{ 'queue' if sb_entity_type == 'queue' else 'topic subscription' }}"
+              - show
+              - "--namespace-name"
+              - "{{ sb_namespace }}"
+              - "--name"
+              - "{{ sb_entity }}"
+              - "--query"
+              - "countDetails.deadLetterMessageCount"
+              - "-o"
+              - "tsv"
+          register: _dlq_count
+          changed_when: false
+
+        - name: Report current DLQ depth
+          ansible.builtin.debug:
+            msg: "DLQ {{ sb_namespace }}/{{ sb_entity }} holds {{ _dlq_count.stdout | trim }} dead-lettered messages."
+
+        - name: "Drain DLQ (skipped in --check mode)"
+          ansible.builtin.command:
+            argv:
+              - python3
+              - "{{ playbook_dir }}/../../scripts/drain_servicebus_dlq.py"
+              - "--conn-str-env"
+              - "SB_CONN"
+              - "--entity"
+              - "{{ sb_entity }}"
+              - "--entity-type"
+              - "{{ sb_entity_type }}"
+              - "--topic"
+              - "{{ sb_topic | default('') }}"
+          environment:
+            SB_CONN: "{{ _sb_conn }}"
+          register: _drain
+          changed_when: "'purged' in _drain.stdout | default('')"
+          when:
+            - not ansible_check_mode
+            - (_dlq_count.stdout | trim | int) > 0
+          no_log: true
+
+      always:
+        - name: Scrub connection string
+          ansible.builtin.set_fact:
+            _sb_conn: null

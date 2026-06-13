@@ -1,0 +1,42 @@
+# {{ ansible_managed }}
+# TLS reverse proxy for {{ nginx_server_name }}.
+# Certificate + key are loaded from an in-memory ramfs mount populated at
+# runtime from Azure Key Vault — they are never stored in git or on persistent
+# disk.
+
+upstream {{ nginx_server_name | replace('.', '_') }}_backend {
+    server {{ nginx_upstream }};
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name {{ nginx_server_name }};
+
+    ssl_certificate     /etc/nginx/tls-inmem/server.crt;
+    ssl_certificate_key /etc/nginx/tls-inmem/server.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_prefer_server_ciphers on;
+
+    # Health endpoint used by the zero-drop restart playbook's drain logic.
+    location = /healthz {
+        access_log off;
+        return 200 "ok\n";
+    }
+
+    location / {
+        proxy_pass http://{{ nginx_server_name | replace('.', '_') }}_backend;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+server {
+    listen 80;
+    server_name {{ nginx_server_name }};
+    return 301 https://$host$request_uri;
+}

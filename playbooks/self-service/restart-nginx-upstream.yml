@@ -1,0 +1,90 @@
+---
+# ==============================================================================
+# Developer / QA Self-Service — Graceful Nginx upstream restart (zero-drop)
+#
+# Persona:  Developers / QA (Rundeck RBAC: self-service)
+# Purpose:  Safely drain active connections from an Nginx node and restart the
+#           upstream service WITHOUT dropping live user traffic. Nodes are taken
+#           out of the load balancer rotation, drained, restarted, health-checked
+#           and returned — one at a time.
+#
+# Self-service jobs are deliberately narrow: scoped to a tenant/env via the node
+# filter Rundeck applies; the playbook re-asserts the resolved scope.
+#
+# Required extra_vars (Rundeck options):
+#   target_tenant, target_env   (used by Rundeck node filter -> group)
+#   upstream_service            systemd unit name (default "nginx")
+# ==============================================================================
+- name: "Graceful Nginx upstream restart :: {{ target_tenant | default('?') }}/{{ target_env | default('?') }}"
+  hosts: role_nginx
+  become: true
+  gather_facts: true
+  serial: 1                      # one web node at a time -> no traffic drop
+  max_fail_percentage: 0
+  vars:
+    upstream_service: "nginx"
+  pre_tasks:
+    - name: Guard against an empty target set
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts | length > 0
+        fail_msg: "No nginx hosts resolved for this tenant/env — check the node filter."
+        quiet: true
+      run_once: true
+
+  tasks:
+    - name: Drain, restart, re-add (per node)
+      block:
+        # --- Take node OUT of rotation --------------------------------------
+        - name: "Drain :: signal the LB health endpoint to fail this node"
+          ansible.builtin.file:
+            path: /var/www/health/lb-drain
+            state: touch
+            mode: "0644"
+
+        - name: "Drain :: wait for in-flight connections to complete"
+          ansible.builtin.wait_for:
+            host: "127.0.0.1"
+            port: 443
+            state: drained
+            timeout: "{{ nginx_drain_timeout_seconds | default(60) }}"
+          # If connections never drain we still proceed after timeout, but log it.
+          register: _drain
+          failed_when: false
+
+        # --- Restart upstream ------------------------------------------------
+        - name: "Restart :: reload then restart the upstream service"
+          ansible.builtin.systemd_service:
+            name: "{{ upstream_service }}"
+            state: restarted
+          register: _restart
+
+        # --- Health check before returning to rotation ----------------------
+        - name: "Verify :: local health endpoint returns 200"
+          ansible.builtin.uri:
+            url: "https://127.0.0.1/healthz"
+            validate_certs: false
+            status_code: [200]
+          register: _health
+          retries: 5
+          delay: 3
+          until: _health.status == 200
+
+        # --- Return node TO rotation ----------------------------------------
+        - name: "Restore :: remove the drain marker (node rejoins the LB)"
+          ansible.builtin.file:
+            path: /var/www/health/lb-drain
+            state: absent
+
+      rescue:
+        - name: "FAILSAFE :: ensure node is drained if restart/health failed"
+          ansible.builtin.file:
+            path: /var/www/health/lb-drain
+            state: touch
+            mode: "0644"
+
+        - name: Abort so the operator investigates this node
+          ansible.builtin.fail:
+            msg: >-
+              {{ upstream_service }} restart/health-check failed on
+              {{ inventory_hostname }} — node left DRAINED (out of rotation).

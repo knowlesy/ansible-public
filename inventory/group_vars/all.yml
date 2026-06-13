@@ -1,0 +1,62 @@
+---
+# ==============================================================================
+# Global variables — apply to every host in every tenant unless overridden by a
+# more specific group_vars/host_vars file (Ansible variable precedence).
+#
+# NOTE: No secrets here. Anything sensitive is fetched at runtime from Azure Key
+# Vault (see akv_* anchors below) and kept in memory only.
+# ==============================================================================
+
+# --- Organisation / estate identity -----------------------------------------
+org_name: "contoso"
+managed_by: "ansible"          # stamped onto every resource Ansible creates
+gitops_repo: "git@github.com:contoso/ansible-platform.git"
+
+# --- Internal DNS -------------------------------------------------------------
+internal_dns_servers:
+  - "10.0.0.4"                 # Hub AAA primary resolver
+  - "10.0.0.5"                 # Hub AAA secondary resolver
+internal_dns_domain: "internal.contoso.net"
+internal_search_domains:
+  - "internal.contoso.net"
+  - "aks.internal.contoso.net"
+
+# --- Time / NTP ---------------------------------------------------------------
+ntp_servers:
+  - "time.windows.com"         # Entra-joined Windows fleet alignment
+  - "0.azure.pool.ntp.org"
+  - "1.azure.pool.ntp.org"
+timezone: "Etc/UTC"
+
+# --- ELK / observability (logs from the whole estate land here) ---------------
+# ELK/Kibana are hosted in AKS in the Hub. Endpoints are internal-only.
+elk_scheme: "https"
+elk_host: "elk.aks.internal.contoso.net"
+elk_port: 9200
+elk_endpoint: "{{ elk_scheme }}://{{ elk_host }}:{{ elk_port }}"
+kibana_endpoint: "https://kibana.aks.internal.contoso.net"
+# Beats/forwarder shipping target (Logstash ingest).
+logstash_endpoint: "logstash.aks.internal.contoso.net:5044"
+# Index naming convention used by drift/audit playbooks.
+elk_index_prefix: "ansible-automation"
+
+# --- Azure authentication strategy -------------------------------------------
+# On Azure-hosted Rundeck runners we use Managed Identity; OIDC in GitHub Actions.
+azure_auth_source: "msi"
+azure_tenant_id_entra: "{{ lookup('env', 'AZURE_TENANT_ID') }}"
+
+# --- Central Key Vault references (resolved at runtime, never stored) ---------
+# Per-tenant vaults override `akv_vault_url` in their own group_vars.
+akv_hub_vault_url: "https://kv-aaa-hub.vault.azure.net"
+akv_lookup_auth: "msi"
+
+# --- Connection defaults ------------------------------------------------------
+ansible_python_interpreter: "/usr/bin/python3"
+# Windows hosts override these in os_windows group_vars.
+ansible_winrm_server_cert_validation: "validate"
+
+# --- Standard tag taxonomy (every Azure resource Ansible touches) -------------
+standard_tags:
+  ManagedBy: "{{ managed_by }}"
+  Org: "{{ org_name }}"
+  SourceRepo: "ansible-platform"

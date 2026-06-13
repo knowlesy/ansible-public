@@ -1,0 +1,5 @@
+# {{ ansible_managed }}
+[Resolve]
+DNS={{ internal_dns_servers | join(' ') }}
+Domains={{ internal_search_domains | join(' ') }}
+DNSStubListener=yes

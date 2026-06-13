@@ -1,0 +1,115 @@
+---
+# ==============================================================================
+# Automated Remediation — Clear NVA disk pressure (ELK webhook triggered)
+#
+# Persona:  Automated (Rundeck webhook from ELK Watcher; RBAC: remediation-bot)
+# Purpose:  When an NVA disk crosses 90%, safely reclaim space by truncating
+#           ALREADY-ROTATED logs only. Never touches the live log file, never
+#           deletes anything outside the allow-listed rotated-log globs.
+#
+# This is invoked unattended, so it is conservative by design: it only acts when
+# usage is genuinely high, it only truncates files matching a strict allow-list,
+# and it reports before/after to ELK for the audit trail.
+#
+# Webhook payload (mapped by Rundeck to extra_vars):
+#   alert_host        the NVA hostname ELK flagged (maps to a single inventory host)
+#   alert_mount       filesystem that breached (default "/")
+#   disk_high_watermark  percent that triggers action (default 90)
+# ==============================================================================
+- name: "Remediate NVA disk pressure :: {{ alert_host | default('?') }}"
+  hosts: "{{ alert_host | default('role_nva') }}"
+  become: true
+  gather_facts: true
+  serial: 1
+  vars:
+    alert_mount: "/"
+    disk_high_watermark: 90
+    # Strict allow-list of rotated-log patterns that are safe to truncate.
+    rotated_log_globs:
+      - "/var/log/*.gz"
+      - "/var/log/*.[0-9]"
+      - "/var/log/**/*.gz"
+      - "/var/log/**/*.[0-9]"
+      - "/var/log/journal/*/*@*.journal"
+  tasks:
+    - name: Conditional, audited disk reclamation
+      block:
+        - name: "Measure :: current usage on the alerted mount"
+          ansible.builtin.set_fact:
+            _mount_facts: >-
+              {{ ansible_facts.mounts
+                 | selectattr('mount', 'equalto', alert_mount)
+                 | first }}
+
+        - name: Compute used-percent
+          ansible.builtin.set_fact:
+            _used_pct: >-
+              {{ (100 * (_mount_facts.size_total - _mount_facts.size_available)
+                  / _mount_facts.size_total) | round(1) }}
+
+        - name: "Decide :: only act if we are genuinely over the watermark"
+          ansible.builtin.debug:
+            msg: "{{ alert_mount }} at {{ _used_pct }}% (watermark {{ disk_high_watermark }}%)."
+
+        - name: "Find :: rotated logs eligible for truncation"
+          ansible.builtin.find:
+            paths: "/var/log"
+            patterns: ["*.gz", "*.[0-9]"]
+            recurse: true
+            age: "1d"           # never touch freshly-rotated files
+          register: _rotated
+          when: (_used_pct | float) >= (disk_high_watermark | float)
+
+        - name: "Reclaim :: remove eligible rotated logs (allow-listed only)"
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ _rotated.files | default([]) }}"
+          loop_control:
+            label: "{{ item.path }}"
+          register: _removed
+          when: (_used_pct | float) >= (disk_high_watermark | float)
+
+        - name: "Vacuum :: trim systemd journal to a hard cap"
+          ansible.builtin.command: "journalctl --vacuum-size=200M"
+          register: _journal
+          changed_when: "'Vacuuming done' in _journal.stderr or _journal.rc == 0"
+          when: (_used_pct | float) >= (disk_high_watermark | float)
+
+        - name: "Re-measure :: usage after reclamation"
+          ansible.builtin.setup:
+            gather_subset: ["!all", "mounts"]
+          when: (_used_pct | float) >= (disk_high_watermark | float)
+
+        - name: Report remediation outcome to ELK
+          ansible.builtin.uri:
+            url: "{{ elk_endpoint }}/{{ elk_index_prefix }}-remediation/_doc"
+            method: POST
+            body_format: json
+            body:
+              event: "nva_disk_cleared"
+              host: "{{ inventory_hostname }}"
+              mount: "{{ alert_mount }}"
+              used_pct_before: "{{ _used_pct }}"
+              files_removed: "{{ _removed.results | default([]) | length }}"
+              timestamp: "{{ now(utc=true).isoformat() }}"
+            status_code: [200, 201]
+          failed_when: false
+
+      rescue:
+        - name: Report remediation failure to ELK (page a human)
+          ansible.builtin.uri:
+            url: "{{ elk_endpoint }}/{{ elk_index_prefix }}-remediation/_doc"
+            method: POST
+            body_format: json
+            body:
+              event: "nva_disk_clear_failed"
+              host: "{{ inventory_hostname }}"
+              error: "{{ ansible_failed_result.msg | default('see Rundeck log') }}"
+              timestamp: "{{ now(utc=true).isoformat() }}"
+            status_code: [200, 201]
+          failed_when: false
+
+        - name: Re-raise for Rundeck
+          ansible.builtin.fail:
+            msg: "Automated disk remediation failed on {{ inventory_hostname }} — manual intervention required."

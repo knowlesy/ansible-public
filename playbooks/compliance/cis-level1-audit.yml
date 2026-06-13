@@ -1,0 +1,134 @@
+---
+# ==============================================================================
+# Compliance — CIS Level 1 hardening (audit / dry-run first)
+#
+# Persona:  Compliance / Platform Security
+# Purpose:  Apply (or audit) CIS Benchmark Level 1 controls across the fleet
+#           using the devsec.hardening + ansible-lockdown roles. Tags restrict
+#           scope to LEVEL 1 only — we do not enforce L2 in this PoC.
+#
+# SAFETY: defaults to AUDIT-ONLY (no enforcement). This is critical for the
+# legacy Windows Server 2012 fleet, where blind CIS enforcement can break
+# services — we assess impact first, then enforce deliberately per host group.
+#
+# Run modes:
+#   * Audit (default):  cis_enforce=false  -> roles run with audit/check toggles
+#                       and we additionally pass --check at the Rundeck layer.
+#   * Enforce:          cis_enforce=true   -> remediation applied (gated by a
+#                       confirmation token; never the default).
+#
+# Required/optional extra_vars:
+#   cis_scope        inventory group (default os_linux)
+#   cis_enforce      bool (default false = audit only)
+#   cis_confirm      required iff cis_enforce=true: "ENFORCE CIS <cis_scope>"
+# ==============================================================================
+- name: "CIS Level 1 :: Linux fleet"
+  hosts: "{{ cis_scope | default('os_linux') }}"
+  become: true
+  gather_facts: true
+  vars:
+    cis_enforce: false
+    # --- Gate Level 1 only via the upstream role's level/section toggles ------
+    # devsec.hardening + ansible-lockdown roles expose audit-vs-remediate and
+    # level switches; we wire them to our cis_enforce flag.
+    os_hardening_enabled: true
+  pre_tasks:
+    - name: Require explicit confirmation before any enforcement
+      ansible.builtin.assert:
+        that:
+          - cis_confirm == "ENFORCE CIS " ~ (cis_scope | default('os_linux'))
+        fail_msg: >-
+          Enforcement requested but not confirmed. Set
+          cis_confirm to 'ENFORCE CIS {{ cis_scope | default('os_linux') }}'.
+        quiet: true
+      when: cis_enforce | bool
+
+    - name: Announce run mode
+      ansible.builtin.debug:
+        msg: >-
+          CIS L1 {{ 'ENFORCE' if cis_enforce | bool else 'AUDIT-ONLY' }} run
+          against '{{ cis_scope | default('os_linux') }}'.
+
+  tasks:
+    - name: Apply CIS Level 1 controls (tag-gated to level1)
+      block:
+        # devsec.hardening — OS, SSH and sysctl baselines (CIS-aligned).
+        - name: "devsec :: OS hardening (Level 1 controls)"
+          ansible.builtin.include_role:
+            name: devsec.hardening.os_hardening
+            apply:
+              tags: ["level1"]
+          vars:
+            # In audit mode, do not actually rewrite configs/reboot.
+            os_hardening_enabled: "{{ cis_enforce | bool }}"
+
+        - name: "devsec :: SSH hardening (Level 1 controls)"
+          ansible.builtin.include_role:
+            name: devsec.hardening.ssh_hardening
+            apply:
+              tags: ["level1"]
+          vars:
+            ssh_hardening_enabled: "{{ cis_enforce | bool }}"
+
+        # ansible-lockdown — full CIS benchmark role, run as AUDIT unless enforce.
+        - name: "lockdown :: Ubuntu 22 CIS (Level 1 sections only)"
+          ansible.builtin.include_role:
+            name: ansible-lockdown.ubuntu_22_cis
+            apply:
+              tags: ["level1"]
+          vars:
+            ubtu22cis_level_1: true
+            ubtu22cis_level_2: false
+            # Audit mode = assess, don't remediate.
+            ubtu22cis_disruption_high: false
+            run_audit: true
+            audit_only: "{{ not (cis_enforce | bool) }}"
+          when: ansible_facts['distribution'] == 'Ubuntu'
+
+        - name: "lockdown :: RHEL/CentOS 9 CIS (Level 1 sections only)"
+          ansible.builtin.include_role:
+            name: ansible-lockdown.rhel_9_cis
+            apply:
+              tags: ["level1"]
+          vars:
+            rhel9cis_level_1: true
+            rhel9cis_level_2: false
+            run_audit: true
+            audit_only: "{{ not (cis_enforce | bool) }}"
+          when: ansible_facts['os_family'] == 'RedHat'
+
+      always:
+        - name: Ship CIS audit summary to ELK
+          ansible.builtin.uri:
+            url: "{{ elk_endpoint }}/{{ elk_index_prefix }}-cis/_doc"
+            method: POST
+            body_format: json
+            body:
+              event: "cis_level1_audit"
+              host: "{{ inventory_hostname }}"
+              mode: "{{ 'enforce' if cis_enforce | bool else 'audit' }}"
+              distribution: "{{ ansible_facts['distribution'] | default('unknown') }}"
+              timestamp: "{{ now(utc=true).isoformat() }}"
+            status_code: [200, 201]
+          delegate_to: localhost
+          failed_when: false
+
+# ------------------------------------------------------------------------------
+# Legacy Windows 2012 — AUDIT ONLY, ALWAYS. We assess CIS impact but never
+# auto-enforce on the fleet that is being migrated off; enforcement there is a
+# manual, change-controlled exercise.
+# ------------------------------------------------------------------------------
+- name: "CIS Level 1 :: Legacy Windows 2012 (audit-only, never enforce)"
+  hosts: os_windows_2012
+  gather_facts: true
+  check_mode: true                 # hard audit-only guarantee for legacy boxes
+  tasks:
+    - name: "lockdown :: Windows CIS benchmark (assessment only)"
+      ansible.builtin.include_role:
+        name: ansible-lockdown.windows_2022_cis
+        apply:
+          tags: ["level1"]
+      vars:
+        # Closest maintained benchmark; used purely to gauge gap on 2012.
+        run_audit: true
+        audit_only: true

@@ -1,0 +1,6 @@
+---
+- name: apply iptables ruleset
+  ansible.builtin.command: "iptables-restore /etc/iptables/rules.v4"
+  # Declarative restore is the apply step; report changed only on success.
+  register: _restore
+  changed_when: _restore.rc == 0

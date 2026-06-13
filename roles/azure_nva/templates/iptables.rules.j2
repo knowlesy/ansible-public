@@ -1,0 +1,34 @@
+# {{ ansible_managed }}
+# Stateful forwarding firewall for NVA {{ inventory_hostname }}.
+# Rendered by roles/azure_nva and applied atomically via iptables-restore.
+*nat
+:PREROUTING ACCEPT [0:0]
+:INPUT ACCEPT [0:0]
+:OUTPUT ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+{% if nva_enable_snat %}
+# SNAT spoke egress out of the WAN interface
+-A POSTROUTING -o {{ nva_wan_interface }} -j MASQUERADE
+{% endif %}
+COMMIT
+
+*filter
+:INPUT DROP [0:0]
+:FORWARD {{ nva_default_forward_policy }} [0:0]
+:OUTPUT ACCEPT [0:0]
+
+# --- INPUT: protect the NVA management plane -------------------------------
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -p tcp --dport 22 -m conntrack --ctstate NEW -j ACCEPT
+-A INPUT -p icmp --icmp-type echo-request -j ACCEPT
+
+# --- FORWARD: stateful transit rules ---------------------------------------
+# Always allow established/related return traffic.
+-A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+{% for rule in nva_allowed_forwards %}
+-A FORWARD -s {{ rule.src }} -d {{ rule.dst }} -p {{ rule.proto }} --dport {{ rule.dport }} -m conntrack --ctstate NEW -j ACCEPT
+{% endfor %}
+# Drop and log anything not explicitly allowed (rate-limited).
+-A FORWARD -m limit --limit 5/min -j LOG --log-prefix "NVA-FORWARD-DROP: "
+COMMIT

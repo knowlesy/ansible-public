@@ -1,0 +1,304 @@
+---
+# ==============================================================================
+# Rundeck declarative job definitions — import with:
+#   rd jobs load -f rundeck/jobs.yaml -F yaml --project AnsiblePlatform
+#
+# Conventions used across every job:
+#   * group:        maps to the Rundeck RBAC persona (ACL policies grant run
+#                   rights per group): platform / sre / self-service /
+#                   perf-test / remediation.
+#   * nodefilter:   selects the Azure dynamic-inventory group(s). Cascading
+#                   options (tenant -> env -> role) build the filter string so
+#                   an operator picks Tenant, then Environment, then Role.
+#   * options:      cascading + required; secrets are NOT options — they are
+#                   read from Rundeck Key Storage / Azure Key Vault at runtime.
+#   * Every job calls ansible-playbook with the project ansible.cfg, so the
+#     azure_rm dynamic inventory and fact cache are used automatically.
+#
+# The shared inventory + cascading tenant/env options are defined once and
+# reused; Rundeck option model is repeated per job for portability.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# PLATFORM ENGINEERING (RBAC group: platform)
+# ------------------------------------------------------------------------------
+- name: "Platform :: Onboard Tenant Spoke"
+  group: platform
+  description: >-
+    Bootstrap a new tenant spoke: foundation RG -> AKS -> ArgoCD registration ->
+    ELK forwarders -> downstream config repo scaffolding.
+  loglevel: INFO
+  executionEnabled: true
+  multipleExecutions: false
+  nodeFilterEditable: false
+  options:
+    - name: new_tenant
+      description: "Spoke tenant code"
+      required: true
+      values: [abc, def, ghi]
+    - name: new_env
+      description: "New environment id"
+      required: true
+      values: [uat01, uat02, uat03, uat04, uat05, shared01, info01]
+    - name: azure_location
+      required: true
+      value: uksouth
+      values: [uksouth, ukwest]
+    - name: onboard_confirm
+      description: "Type: ONBOARD <tenant>/<env>"
+      required: true
+  sequence:
+    keepgoing: false
+    strategy: node-first
+    commands:
+      - script: |-
+          ansible-playbook playbooks/platform/onboard-tenant-spoke.yml \
+            -e "new_tenant=${option.new_tenant}" \
+            -e "new_env=${option.new_env}" \
+            -e "azure_location=${option.azure_location}" \
+            -e "onboard_confirm=${option.onboard_confirm}"
+
+- name: "Platform :: AKS Node Drain & Reboot"
+  group: platform
+  description: "Cordon -> drain -> reboot -> uncordon AKS worker nodes for OS patching."
+  options:
+    - name: aks_resource_group
+      required: true
+    - name: aks_cluster_name
+      required: true
+    - name: node_batch
+      value: "1"
+      values: ["1", "25%", "50%"]
+    - name: drain_confirm
+      description: "Type: DRAIN <aks_cluster_name>"
+      required: true
+  sequence:
+    keepgoing: false
+    commands:
+      - script: |-
+          ansible-playbook playbooks/platform/aks-node-drain-reboot.yml \
+            -e "aks_resource_group=${option.aks_resource_group}" \
+            -e "aks_cluster_name=${option.aks_cluster_name}" \
+            -e "node_batch=${option.node_batch}" \
+            -e "drain_confirm=${option.drain_confirm}"
+
+# ------------------------------------------------------------------------------
+# SRE / OPERATIONS (RBAC group: sre)
+# ------------------------------------------------------------------------------
+- name: "SRE :: NVA Route Management"
+  group: sre
+  description: "Add/remove a CIDR route on Linux NVAs with pre/post validation."
+  nodefilters:
+    dispatch:
+      threadcount: 1            # serial; matches playbook serial:1
+    filter: "tags.Role: nva tags.Tenant: ${option.tenant}"
+  options:
+    - name: tenant
+      required: true
+      values: [aaa, abc, def, ghi]
+    - name: route_action
+      required: true
+      value: add
+      values: [add, remove]
+    - name: route_cidr
+      description: "CIDR, e.g. 10.50.0.0/16"
+      required: true
+    - name: route_gateway
+      description: "Next-hop IP (required for add)"
+      required: false
+    - name: validate_target
+      description: "IP to ping through the NVA to prove forwarding"
+      required: true
+  sequence:
+    keepgoing: false
+    commands:
+      - script: |-
+          ansible-playbook playbooks/sre/nva-route-management.yml \
+            --limit "role_nva:&tenant_${option.tenant}" \
+            -e "route_action=${option.route_action}" \
+            -e "route_cidr=${option.route_cidr}" \
+            -e "route_gateway=${option.route_gateway}" \
+            -e "validate_target=${option.validate_target}"
+
+- name: "SRE :: PostgreSQL VACUUM ANALYZE"
+  group: sre
+  description: "Targeted VACUUM ANALYZE driven by performance alerts."
+  options:
+    - name: tenant
+      required: true
+      values: [abc, def, ghi]
+    - name: target_env
+      required: true
+      values: [uat01, uat02, uat03, uat04, uat05, shared01]
+    - name: target_database
+      required: true
+    - name: target_tables
+      description: "Comma-separated tables; empty = whole DB"
+      required: false
+  sequence:
+    commands:
+      - script: |-
+          ansible-playbook playbooks/sre/postgres-maintenance.yml \
+            -e "target_env=${option.target_env}" \
+            -e "target_database=${option.target_database}" \
+            -e '{"target_tables": [${option.target_tables}]}'
+
+- name: "SRE :: Purge Service Bus DLQ"
+  group: sre
+  description: "DESTRUCTIVE: drain a Service Bus dead-letter queue during incidents."
+  options:
+    - name: sb_namespace
+      required: true
+    - name: sb_entity
+      required: true
+    - name: sb_entity_type
+      required: true
+      value: queue
+      values: [queue, subscription]
+    - name: sb_topic
+      required: false
+    - name: purge_confirm
+      description: "Type: PURGE <namespace>/<entity>"
+      required: true
+  sequence:
+    commands:
+      - script: |-
+          ansible-playbook playbooks/sre/purge-service-bus-dlq.yml \
+            -e "sb_namespace=${option.sb_namespace}" \
+            -e "sb_entity=${option.sb_entity}" \
+            -e "sb_entity_type=${option.sb_entity_type}" \
+            -e "sb_topic=${option.sb_topic}" \
+            -e "purge_confirm=${option.purge_confirm}"
+
+# ------------------------------------------------------------------------------
+# DEVELOPER / QA SELF-SERVICE (RBAC group: self-service)
+# ------------------------------------------------------------------------------
+- name: "Self-Service :: Restart Nginx Upstream (zero-drop)"
+  group: self-service
+  description: "Drain connections and restart Nginx without dropping live traffic."
+  nodefilters:
+    dispatch:
+      threadcount: 1
+    filter: "tags.Role: nginx tags.Tenant: ${option.target_tenant} tags.Environment: ${option.target_env}"
+  options:
+    - name: target_tenant
+      required: true
+      values: [abc, def, ghi]
+    - name: target_env
+      required: true
+      values: [uat01, uat02, uat03, uat04, uat05, shared01]
+    - name: upstream_service
+      value: nginx
+  sequence:
+    commands:
+      - script: |-
+          ansible-playbook playbooks/self-service/restart-nginx-upstream.yml \
+            --limit "role_nginx:&tenant_${option.target_tenant}:&env_${option.target_env}" \
+            -e "target_tenant=${option.target_tenant}" \
+            -e "target_env=${option.target_env}" \
+            -e "upstream_service=${option.upstream_service}"
+
+- name: "Self-Service :: Seed MongoDB Test Data (UAT only)"
+  group: self-service
+  description: "Load sanitised datasets into external MongoDB for UAT."
+  options:
+    - name: target_env
+      required: true
+      values: [uat01, uat02, uat03, uat04, uat05]
+    - name: dataset_name
+      required: true
+    - name: target_db
+      required: true
+    - name: drop_existing
+      value: "false"
+      values: ["false", "true"]
+  sequence:
+    commands:
+      - script: |-
+          ansible-playbook playbooks/self-service/deploy-test-data-mongodb.yml \
+            -e "target_env=${option.target_env}" \
+            -e "dataset_name=${option.dataset_name}" \
+            -e "target_db=${option.target_db}" \
+            -e "drop_existing=${option.drop_existing}"
+
+- name: "Self-Service :: Trigger ArgoCD Sync"
+  group: self-service
+  description: "Force an immediate ArgoCD application sync, bypassing polling."
+  options:
+    - name: target_env
+      required: true
+      values: [uat01, uat02, uat03, uat04, uat05, shared01]
+    - name: argocd_app
+      required: true
+    - name: sync_prune
+      value: "false"
+      values: ["false", "true"]
+  sequence:
+    commands:
+      - script: |-
+          ansible-playbook playbooks/self-service/trigger-argocd-sync.yml \
+            -e "target_env=${option.target_env}" \
+            -e "argocd_app=${option.argocd_app}" \
+            -e "sync_prune=${option.sync_prune}"
+
+# ------------------------------------------------------------------------------
+# PERFORMANCE TESTERS (RBAC group: perf-test)
+# ------------------------------------------------------------------------------
+- name: "Perf :: Toggle DEBUG Logging (auto-revert)"
+  group: perf-test
+  description: "Temporarily raise Nginx/AKS log level to DEBUG; auto-reverts."
+  options:
+    - name: target_tenant
+      required: true
+      values: [abc, def, ghi]
+    - name: target_env
+      required: true
+      values: [uat01, uat02, uat03, uat04, uat05]
+    - name: debug_duration_minutes
+      value: "30"
+      values: ["15", "30", "60", "120"]
+    - name: nginx_enabled
+      value: "true"
+      values: ["true", "false"]
+    - name: aks_enabled
+      value: "false"
+      values: ["true", "false"]
+    - name: aks_namespace
+      required: false
+    - name: aks_deployment
+      required: false
+  sequence:
+    commands:
+      - script: |-
+          ansible-playbook playbooks/perf-test/toggle-debug-logging.yml \
+            --limit "role_nginx:&tenant_${option.target_tenant}:&env_${option.target_env}" \
+            -e "debug_duration_minutes=${option.debug_duration_minutes}" \
+            -e "nginx_enabled=${option.nginx_enabled}" \
+            -e "aks_enabled=${option.aks_enabled}" \
+            -e "aks_namespace=${option.aks_namespace}" \
+            -e "aks_deployment=${option.aks_deployment}"
+
+# ------------------------------------------------------------------------------
+# AUTOMATED REMEDIATION (RBAC group: remediation; webhook-triggered)
+# ------------------------------------------------------------------------------
+- name: "Remediation :: Clear NVA Disk (ELK webhook)"
+  group: remediation
+  description: "Truncate rotated logs on an NVA when disk crosses the watermark."
+  # Webhook plugin posts ELK alert JSON; a Rundeck webhook maps fields -> options.
+  options:
+    - name: alert_host
+      description: "NVA hostname from the ELK alert"
+      required: true
+    - name: alert_mount
+      value: "/"
+    - name: disk_high_watermark
+      value: "90"
+  sequence:
+    keepgoing: false
+    commands:
+      - script: |-
+          ansible-playbook playbooks/remediation/clear-nva-disk.yml \
+            --limit "${option.alert_host}" \
+            -e "alert_host=${option.alert_host}" \
+            -e "alert_mount=${option.alert_mount}" \
+            -e "disk_high_watermark=${option.disk_high_watermark}"
